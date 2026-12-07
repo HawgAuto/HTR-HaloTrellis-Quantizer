@@ -77,3 +77,12 @@ Pre-quantized `SO4-3.00` checkpoints ready for [`HawgAuto/htr-xdna-server`](http
 - [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4)
 - [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4)
 - [`hstolte/d1-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/d1-Omni-2B-HTR-SO4)
+
+
+## HTR-XDNA-SO4-5.00 (`5.000 BPW`, Backbone Upgrade)
+
+`htr/xdna_so4_k5.py` + `htr/csrc/htr_so4_k5.c` extend the XDNA2 `L=11` `vldb.4x32` trellis format to **5.000 bits-per-weight** (`V=2`, `K_shift=8`, `T=64`, `S_CB=32.0`) while preserving the exact same `16 KiB` hardware LUT footprint (`[2048, 2]` zero-padded to `[2048, 4]`):
+
+- **Wire format:** `2` rings per `kb` block (`256` weights = `128 B` states + `32 B` signs = `160 B`), `2` `kb` blocks per `kp` pair (`512` weights = `320 B`), `2,560 B` per `64x64` K-tile (`burst_kt` in `{4, 3, 2, 1}`).
+- **Gaussian SQNR:** **`27.98 dB`** (~`13.8x` lower MSE than `SO4-3.00`), ideal for 100%-active dense backbones (`LFM3-1.7B`, `LFM3-Omni-2B`, `Qwen4-35B-A3B` backbone).
+- **v4 Calibration Numerics:** `allow_tf32=False`, FP64 `cholesky_ex` with automatic FP64 `eigh` PSD guard, MaCa `2K/4K/8K` (`0.50/0.28/0.22`) dual-stream GPTAQ (`beta=0.5`), CurveTQ, QTIP tail-biting seam, and greedy Hessian-weighted FP32 row-scale refit.
