@@ -553,18 +553,58 @@ def silu(x: np.ndarray) -> np.ndarray:
     return x / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
 
 
-def make_rope_tables(seq_len: int, head_dim: int, theta: float, partial_factor: float = 1.0):
+# Abramowitz & Stegun 7.1.26 erf approximation (max abs err 1.5e-7), vectorized for GeGLU calibration.
+_ERF_P = 0.3275911
+_ERF_A = (0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429)
+
+
+def erf_approx(x: np.ndarray) -> np.ndarray:
+    ax = np.abs(x)
+    t = 1.0 / (1.0 + _ERF_P * ax)
+    poly = ((((_ERF_A[4] * t + _ERF_A[3]) * t + _ERF_A[2]) * t + _ERF_A[1]) * t + _ERF_A[0]) * t
+    y = 1.0 - poly * np.exp(-ax * ax)
+    return np.copysign(y, x)
+
+
+def gelu(x: np.ndarray) -> np.ndarray:
+    return 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865476))
+
+
+def mlp_activation(x: np.ndarray, act: str) -> np.ndarray:
+    if act == "gelu":
+        return gelu(x)
+    return silu(x)
+
+
+def make_rope_tables(seq_len: int, head_dim: int, theta: float, partial_factor: float = 1.0,
+                     rope_style: str = "proportional"):
+    pos = np.arange(seq_len, dtype=np.float32)
+    if rope_style == "slice":
+        rope_dim = int(partial_factor * head_dim)
+        rope_dim -= rope_dim % 2
+        inv_freq = 1.0 / (theta ** (np.arange(0, rope_dim, 2, dtype=np.float32) / rope_dim))
+        freqs = np.outer(pos, inv_freq)
+        emb = np.concatenate([freqs, freqs], axis=-1)
+        return np.cos(emb).astype(np.float32), np.sin(emb).astype(np.float32)
     half = head_dim // 2
     n_rot = int(partial_factor * head_dim) // 2
     inv_freq = np.zeros(half, dtype=np.float32)
     inv_freq[:n_rot] = 1.0 / (theta ** (np.arange(0, n_rot * 2, 2, dtype=np.float32) / head_dim))
-    pos = np.arange(seq_len, dtype=np.float32)
     freqs = np.outer(pos, inv_freq)
     emb = np.concatenate([freqs, freqs], axis=-1)
     return np.cos(emb).astype(np.float32), np.sin(emb).astype(np.float32)
 
 
-def apply_rope(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+def apply_rope(x: np.ndarray, cos: np.ndarray, sin: np.ndarray, rope_style: str = "proportional") -> np.ndarray:
+    if rope_style == "slice":
+        rd = cos.shape[-1]
+        rh = rd // 2
+        xr = x[..., :rd]
+        rot = np.concatenate([-xr[..., rh:], xr[..., :rh]], axis=-1)
+        out = xr * cos[None, None, :, :] + rot * sin[None, None, :, :]
+        if rd < x.shape[-1]:
+            out = np.concatenate([out, x[..., rd:]], axis=-1)
+        return out
     half = x.shape[-1] // 2
     rot = np.concatenate([-x[..., half:], x[..., :half]], axis=-1)
     return x * cos[None, None, :, :] + rot * sin[None, None, :, :]
@@ -585,7 +625,8 @@ def run_conv_op(x_norm, W_in, conv_w, W_out):
     return pre_out @ W_out.T, pre_out
 
 
-def run_attn_op(x_norm, W_qkv, q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sliding_window):
+def run_attn_op(x_norm, W_qkv, q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sliding_window,
+                rope_style: str = "proportional"):
     B, S, _ = x_norm.shape
     qkv = x_norm @ W_qkv.T
     qd = n_heads * head_dim
@@ -596,8 +637,8 @@ def run_attn_op(x_norm, W_qkv, q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv,
         q = rmsnorm(q, q_nw, eps)
     if k_nw is not None:
         k = rmsnorm(k, k_nw, eps)
-    q = apply_rope(q.transpose(0, 2, 1, 3), cos, sin)
-    k = apply_rope(k.transpose(0, 2, 1, 3), cos, sin)
+    q = apply_rope(q.transpose(0, 2, 1, 3), cos, sin, rope_style=rope_style)
+    k = apply_rope(k.transpose(0, 2, 1, 3), cos, sin, rope_style=rope_style)
     v = qkv[:, :, qd + kvd:].reshape(B, S, n_kv, head_dim).transpose(0, 2, 1, 3)
     rep = n_heads // n_kv
     k = np.repeat(k, rep, axis=1)
@@ -686,6 +727,8 @@ def main() -> None:
     ap.add_argument("--beta", type=float, default=0.5, help="GPTAQ asymmetric compensation weight (default: 0.5)")
     ap.add_argument("--skip-lmhead", action="store_true", help="Skip quantizing lm_head")
     ap.add_argument("--export-unified", action="store_true", help="Also copy tokenizer/config/d1 files and extract omni_mm.safetensors")
+    ap.add_argument("--rope-style", choices=["auto", "proportional", "slice"], default="auto",
+                    help="RoPE rotation style: auto-detect (Spark=slice), proportional (LFM3), or slice")
     args = ap.parse_args()
 
     if not args.calib and not args.synthetic_calib:
@@ -706,9 +749,15 @@ def main() -> None:
     use_sandwich = bool(tcfg.get("use_sandwich_norm", False))
     sliding_window = tcfg.get("sliding_window", None)
     rope_params = tcfg.get("rope_parameters", {})
+    mlp_act = str(tcfg.get("hidden_act", "silu"))
+    archs = tcfg.get("architectures") or cfg.get("architectures") or []
+    model_type = str(tcfg.get("model_type", cfg.get("model_type", "")))
+    auto_slice = any("spark" in str(a).lower() for a in archs) or "spark" in model_type.lower()
+    rope_style = args.rope_style if args.rope_style != "auto" else ("slice" if auto_slice else "proportional")
 
     print(f"=== HTR-XDNA SO4-3.00 Quantizing {args.model} -> {args.out} ===", flush=True)
-    print(f"  Arch: {n_layers}L, D={D}, I={I}, H={n_heads}/{n_kv}, Dh={head_dim}, sandwich={use_sandwich}, beta={args.beta}", flush=True)
+    print(f"  Arch: {n_layers}L, D={D}, I={I}, H={n_heads}/{n_kv}, Dh={head_dim}, sandwich={use_sandwich}, "
+          f"act={mlp_act}, rope={rope_style}, beta={args.beta}", flush=True)
 
     cb_path = args.codebook or os.path.join(args.out, "codebook_i8.npy")
     cb_i8 = train_or_load_codebook(cb_path)
@@ -738,9 +787,9 @@ def main() -> None:
 
     reader = SafeTensorsReader(args.model)
     prefix = "model."
-    if not reader.has("model.embed_tokens.weight"):
+    if not (reader.has("model.embed_tokens.weight") or reader.has("model.embedding.weight")):
         for cand in ("language_model.model.", "model.language_model.", "llm.model."):
-            if reader.has(cand + "embed_tokens.weight"):
+            if reader.has(cand + "embed_tokens.weight") or reader.has(cand + "embedding.weight"):
                 prefix = cand
                 break
     print(f"  Weight prefix: '{prefix}'", flush=True)
@@ -756,6 +805,7 @@ def main() -> None:
             tcfg["intermediate_size"] = I
 
     rope_cache = {}
+    rope_rot_by_type = {}
     for lt in set(layer_types):
         if lt != "conv":
             if isinstance(rope_params, dict) and lt in rope_params and isinstance(rope_params[lt], dict):
@@ -764,9 +814,14 @@ def main() -> None:
                 rp = rope_params
             else:
                 rp = {"rope_theta": tcfg.get("rope_theta", 1000000.0), "partial_rotary_factor": 1.0}
-            rope_cache[lt] = make_rope_tables(S, head_dim, float(rp["rope_theta"]), float(rp.get("partial_rotary_factor", 1.0)))
+            pf = float(rp.get("partial_rotary_factor", 1.0))
+            rope_cache[lt] = make_rope_tables(S, head_dim, float(rp["rope_theta"]), pf, rope_style=rope_style)
+            rope_rot_by_type[lt] = int(rope_cache[lt][0].shape[-1])
 
-    X_fp = reader.load_embed_rows_f32(prefix + "embed_tokens.weight", tok_mat)
+    embed_key = _first_present(reader, prefix + "embed_tokens.weight", prefix + "embedding.weight")
+    if embed_key is None:
+        raise KeyError(f"Could not find embedding weight under prefix '{prefix}' (tried embed_tokens.weight, embedding.weight)")
+    X_fp = reader.load_embed_rows_f32(embed_key, tok_mat)
     X_q = X_fp.copy()
 
     w_bin_path = os.path.join(args.out, "weights_so4.bin")
@@ -779,6 +834,9 @@ def main() -> None:
             "block_ldlq_cols": 16, "curvetq": True, "seam": "qtip", "scale_refit": False,
         },
         "config": tcfg,
+        "mlp_act": mlp_act,
+        "rope_style": rope_style,
+        "rope_rot": rope_rot_by_type,
         "matrices": {},
     }
     params = {}
@@ -849,18 +907,22 @@ def main() -> None:
             y_op_q = pre_q @ res_out["What"].T
             del W_in, W_out, res_in, res_out, pre_fp, pre_q, H_out, cd_out
         else:
-            W_q = reader.load_f32(lp + "self_attn.q_proj.weight")
-            W_k = reader.load_f32(lp + "self_attn.k_proj.weight")
-            W_v = reader.load_f32(lp + "self_attn.v_proj.weight")
-            W_qkv = np.concatenate([W_q, W_k, W_v], axis=0)
-            del W_q, W_k, W_v
+            qkv_key = _first_present(reader, lp + "self_attn.q_k_v_proj.weight")
+            if qkv_key is not None:
+                W_qkv = reader.load_f32(qkv_key)
+            else:
+                W_q = reader.load_f32(lp + "self_attn.q_proj.weight")
+                W_k = reader.load_f32(lp + "self_attn.k_proj.weight")
+                W_v = reader.load_f32(lp + "self_attn.v_proj.weight")
+                W_qkv = np.concatenate([W_q, W_k, W_v], axis=0)
+                del W_q, W_k, W_v
             W_o = reader.load_f32(_first_present(reader, lp + "self_attn.o_proj.weight", lp + "self_attn.out_proj.weight"))
             q_nw_k = _first_present(reader, lp + "self_attn.q_norm.weight", lp + "self_attn.q_layernorm.weight")
             k_nw_k = _first_present(reader, lp + "self_attn.k_norm.weight", lp + "self_attn.k_layernorm.weight")
             q_nw = reader.load_f32(q_nw_k) if q_nw_k else None
             k_nw = reader.load_f32(k_nw_k) if k_nw_k else None
-            gate_key = lp + "self_attn.gate_proj.weight"
-            gate_w = reader.load_f32(gate_key) if reader.has(gate_key) else None
+            gate_key = _first_present(reader, lp + "self_attn.gate_proj.weight", lp + "self_attn.g_proj.weight")
+            gate_w = reader.load_f32(gate_key) if gate_key else None
             if q_nw is not None:
                 params[f"L{li}.q_norm"] = q_nw
             if k_nw is not None:
@@ -874,8 +936,8 @@ def main() -> None:
 
             cos, sin = rope_cache[lt]
             sw = sliding_window if lt == "sliding_attention" else None
-            y_op_fp, pre_fp = run_attn_op(x_op_fp, W_qkv, q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sw)
-            _, pre_q = run_attn_op(x_op_q, res_qkv["What"], q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sw)
+            y_op_fp, pre_fp = run_attn_op(x_op_fp, W_qkv, q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sw, rope_style=rope_style)
+            _, pre_q = run_attn_op(x_op_q, res_qkv["What"], q_nw, k_nw, gate_w, W_o, cos, sin, n_heads, n_kv, head_dim, eps, sw, rope_style=rope_style)
             H_o, cd_o = stats_2d(pre_fp, pre_q)
 
             res_o = encode_matrix_so4(W_o, H_o, cd_o, cb_i8, seed=10000 + li * 10 + 2, beta=args.beta)
@@ -905,10 +967,10 @@ def main() -> None:
         layer_sqnrs.append(("w13", -10 * math.log10(max(res_13["rel_H"], 1e-12))))
 
         h13_fp = x_ff_fp @ W_13.T
-        mid_fp = silu(h13_fp[:, :, :I]) * h13_fp[:, :, I:]
+        mid_fp = mlp_activation(h13_fp[:, :, :I], mlp_act) * h13_fp[:, :, I:]
         del h13_fp, W_13
         h13_q = x_ff_q @ res_13["What"].T
-        mid_q = silu(h13_q[:, :, :I]) * h13_q[:, :, I:]
+        mid_q = mlp_activation(h13_q[:, :, :I], mlp_act) * h13_q[:, :, I:]
         del h13_q, res_13, H_ff, cd_ff, x_ff_fp, x_ff_q
 
         H_w2, cd_w2 = stats_2d(mid_fp, mid_q)
@@ -944,7 +1006,7 @@ def main() -> None:
     if not args.skip_lmhead:
         t_lm = time.perf_counter()
         H_lm, cd_lm = stats_2d(X_fin_fp, X_fin_q)
-        lm_key = "lm_head.weight" if reader.has("lm_head.weight") else (prefix + "embed_tokens.weight")
+        lm_key = "lm_head.weight" if reader.has("lm_head.weight") else embed_key
         W_lm = reader.load_f32(lm_key)
         V_orig = W_lm.shape[0]
         V_pad = ((V_orig + 511) // 512) * 512
@@ -968,8 +1030,8 @@ def main() -> None:
 
     emb_out = os.path.join(args.out, "embed_tokens.bf16.bin")
     if not os.path.exists(emb_out):
-        fn = reader.key_to_file[prefix + "embed_tokens.weight"]
-        info = reader.headers[fn][prefix + "embed_tokens.weight"]
+        fn = reader.key_to_file[embed_key]
+        info = reader.headers[fn][embed_key]
         off0, off1 = info["data_offsets"]
         with open(reader.files[fn], "rb") as fs, open(emb_out, "wb") as fd:
             fs.seek(reader.data_starts[fn] + off0)
