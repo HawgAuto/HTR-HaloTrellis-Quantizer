@@ -318,6 +318,10 @@ def main():
                     help="pseudo-token weight for --hessian-mode shrink (default 1024)")
     ap.add_argument("--softp-batch", type=int, default=8192,
                     help="token batch size for streaming FP32 softp/shrink Hessians")
+    ap.add_argument("--shared-expert-su", action="store_true",
+                    default=os.environ.get("HTR_SHARED_EXPERT_SU", "0").strip().lower() in ("1", "true", "yes"),
+                    help="share one layer-wide input sign vector su across all routed experts' gate/up projections "
+                         "(also enabled via HTR_SHARED_EXPERT_SU=1); reduces Act0 FWHT and A1 scratch by topk")
     ap.add_argument("--rev", action="store_true", help="walk layers in reverse (second worker)")
     ap.add_argument("--x-cpu", action="store_true", help="keep the layer dump X on CPU, gather per expert")
     ap.add_argument("--max-chunks", type=int, default=0, help="stop cleanly after this many new chunks; 0 means all")
@@ -329,7 +333,7 @@ def main():
         ap.error("--shrink-n0 must be positive")
     if a.softp_batch <= 0:
         ap.error("--softp-batch must be positive")
-    non_legacy = a.scale_refit or a.seam != "htr" or a.hessian_mode != "hard"
+    non_legacy = a.scale_refit or a.seam != "htr" or a.hessian_mode != "hard" or a.shared_expert_su
     pf = os.path.join(a.out, "PLAN.json")
     def _check_plan_recipe(plan_obj):
         prev_refit = plan_obj.get("scale_refit", False)
@@ -341,6 +345,9 @@ def main():
             raise ValueError("hessian-mode PLAN mismatch; use a separate output tree")
         if a.hessian_mode == "shrink" and plan_obj.get("shrink_n0", 1024.0) != a.shrink_n0:
             raise ValueError("shrink-n0 PLAN mismatch; use a separate output tree")
+        prev_shared_su = plan_obj.get("shared_expert_su", False)
+        if type(prev_shared_su) is not bool or prev_shared_su != a.shared_expert_su:
+            raise ValueError("shared-expert-su PLAN mismatch; use a separate output tree")
     if os.path.exists(pf):
         with open(pf) as f:
             _check_plan_recipe(json.load(f))
@@ -364,6 +371,8 @@ def main():
         plan_extra["hessian_mode"] = a.hessian_mode
         if a.hessian_mode == "shrink":
             plan_extra["shrink_n0"] = a.shrink_n0
+    if a.shared_expert_su:
+        plan_extra["shared_expert_su"] = True
     write_plan_if_absent(pf, dict({k: getattr(a, k) for k in keys}, layers=a.layers, format=FORMAT, **plan_extra))
     with open(pf) as f:
         plan = json.load(f)
@@ -431,7 +440,8 @@ def main():
                 jobs_gu += [dict(W=G.float(), H=Hin), dict(W=U.float(), H=Hin)]
                 jobs_dn.append(dict(W=D.float(), H=Hdn))
                 meta.append(dict(e=e, n=n, Hin=Hin, Hdn=Hdn, G=G, U=U, D=D))
-            r_gu = encode.encode_group(jobs_gu, a.bits, seed=a.seed + 7919 * L + 104729 * e0, shared_su=True, damp=a.damp, **refit_kw, **seam_kw)
+            su_kw: dict[str, Any] = dict(su_seed=a.seed + 7919 * L) if a.shared_expert_su else {}
+            r_gu = encode.encode_group(jobs_gu, a.bits, seed=a.seed + 7919 * L + 104729 * e0, shared_su=True, damp=a.damp, **refit_kw, **seam_kw, **su_kw)
             r_dn = encode.encode_group(jobs_dn, a.bits, seed=a.seed + 7919 * L + 104729 * e0 + 1, shared_su=True, damp=a.damp, **refit_kw, **seam_kw)
             keep, rows_out, verify_s = [], [], 0.0
             for i, m in enumerate(meta):
@@ -467,6 +477,8 @@ def main():
                 enc_meta["hessian_mode"] = a.hessian_mode
                 if a.hessian_mode == "shrink":
                     enc_meta["shrink_n0"] = a.shrink_n0
+            if a.shared_expert_su:
+                enc_meta["shared_expert_su"] = True
             if enc_meta:
                 z["encoder"] = enc_meta
             assert strip_what(z), "reconstruction leaked into a P2 chunk"

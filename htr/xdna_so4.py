@@ -446,6 +446,11 @@ def verify_slab_exact(slab, su, sv, rs, What, cb_i8, N, K) -> float:
     return err
 
 
+def make_layer_expert_su(K: int, seed: int) -> np.ndarray:
+    """Draw a deterministic layer-wide +-1 RHT input sign vector shared across all routed experts."""
+    return np.random.default_rng(int(seed)).choice([-1.0, 1.0], size=K).astype(np.float32)
+
+
 def encode_matrix_so4(
     W: np.ndarray,
     H_hat: np.ndarray,

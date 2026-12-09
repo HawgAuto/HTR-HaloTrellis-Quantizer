@@ -36,15 +36,16 @@ def blk_had_cols(W, bs=128):
     return (W.reshape(m, n // bs, bs) @ wire.hadamard(bs, W.device).T).reshape(m, n)
 
 
-def make_signs(n, m, seed, ji, shared_su):
+def make_signs(n, m, seed, ji, shared_su, su_seed=None):
     """legacy (shared_su=False): exactly htrq.rht_forward(seed + 7919*ji) draws su then sv from one generator.
-    shared: su from generator(seed) for the whole input group, sv from generator(seed + 7919*(ji+1))."""
+    shared: su from generator(seed if su_seed is None else su_seed) for the whole input group,
+    sv from generator(seed + 7919*(ji+1))."""
     if not shared_su:
         g = torch.Generator().manual_seed(seed + 7919 * ji)
         su = (torch.randint(0, 2, (n,), generator=g) * 2 - 1).float()
         sv = (torch.randint(0, 2, (m,), generator=g) * 2 - 1).float()
         return su, sv
-    g = torch.Generator().manual_seed(seed)
+    g = torch.Generator().manual_seed(seed if su_seed is None else su_seed)
     su = (torch.randint(0, 2, (n,), generator=g) * 2 - 1).float()
     g2 = torch.Generator().manual_seed(seed + 7919 * (ji + 1))
     sv = (torch.randint(0, 2, (m,), generator=g2) * 2 - 1).float()
@@ -92,7 +93,8 @@ def apply_gptaq_shift(W, H_hat, cross_delta, beta=0.5, damp=0.01):
 
 @torch.no_grad()
 def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, log=None,
-                 *, scale_refit=False, refit_row_batch=128, seam="htr", intra_block_curv=False):
+                 *, scale_refit=False, refit_row_batch=128, seam="htr", intra_block_curv=False,
+                 su_seed=None):
     """Encode jobs sharing n; optional fixed-path FP16 scale refit is default-off.
 
     seam: tail-biting seam rule for every trellis block, 'htr' (default, unchanged) or opt-in 'qtip'
@@ -114,7 +116,7 @@ def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, 
         H = jb["H"].float().to(W.device)
         m = W.shape[0]
         assert m % 128 == 0 and W.shape[1] == n
-        su, sv = make_signs(n, m, seed, ji, shared_su)
+        su, sv = make_signs(n, m, seed, ji, shared_su, su_seed=su_seed)
         su, sv = su.to(W.device), sv.to(W.device)
         Wt = blk_had_cols(W * sv[:, None] * su[None, :])
         Wt = blk_had_cols(Wt.T.contiguous()).T
