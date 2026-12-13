@@ -44,3 +44,5 @@ We also implemented and evaluated sequential error-compensation methods on our 1
 
 - **ExLlamaV3 / EXL3** — [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) (trellis codec & quantization engineering)
 - **exlr8** — [kindlingai/exlr8](https://github.com/kindlingai/exlr8) (format-and-engine co-design inspiration)
+- **Halogen (`peonist-ai` / `HT4`)** — [peonist-ai/halogen-flash-server](https://github.com/peonist-ai/halogen-flash-server) · [peonist-ai/halogen-qwen4-35b-a3b-ht4](https://huggingface.co/peonist-ai/halogen-qwen4-35b-a3b-ht4) (directly inspired layer-wide `--shared-expert-su` / `HTR_SHARED_EXPERT_SU=1` Hadamard sign sharing across routed MoE experts, commit `8efa602`, and `FP8G` PLE compression)
+- **CIRU (`ciru-ai` / `Ciru G4`)** — [ciru-ai](https://github.com/ciru-ai) · [jcbtc/Qwen3.8-Flash-CIRU-STRIX-IU4](https://huggingface.co/jcbtc/Qwen3.8-Flash-CIRU-STRIX-IU4) (Strix Halo RDNA 3.5 `gfx1151` low-bit kernel and `Wave32-SoA` layout co-design lineage)
