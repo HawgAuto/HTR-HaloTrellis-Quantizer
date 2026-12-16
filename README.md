@@ -1,39 +1,55 @@
 ![Halo Trellis: a copper path woven through a sculptural trellis halo. More model. Fewer weight bytes.](media/hero.png)
 
-# HTR — Halo Trellis (`v0.3.1`)
+# HTR — Halo Trellis (`v0.4.0`)
 
-**More model. Fewer bytes. Now on the NPU.**
+**More model. Fewer bytes. Two-sided Fisher encoding, zero-byte logit-KL refit, and XDNA2 `SO4-5.00`.**
 
-**HTR v0.3.1 — Precision low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs.**
+**HTR v0.4.0 — Precision low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs.**
 
-HTR combines Hessian-aware encoding, rotated trellis quantization, and hardware-oriented GPU kernels to preserve model fidelity while storing and moving fewer weight bytes. It brings the codec, encoder, packed format, and execution path together around the Radeon 8060S's shared-memory architecture.
+HTR combines Hessian-aware encoding, rotated trellis quantization, and hardware-aligned codebooks to preserve model fidelity while storing and moving fewer weight bytes across AMD Strix Halo GPUs (`HTR-W1`) and XDNA2 / AIE2P NPUs (`SO4-3.00` / `SO4-5.00`).
 
 The goal is practical: **more model in memory, less weight traffic per generated token, and precision where it matters.**
 
-HTR was inspired by exlr8 and builds on work by the ExLlamaV3/EXL3, QTIP, QuIP/QuIP#, and GPTQ/LDLQ authors. We gratefully acknowledge that foundation; our [lineage and technical differences](docs/LINEAGE.md) explain how HTR specializes the codebook, checkpoint format, and execution path for Strix Halo.
+HTR was inspired by `exlr8` and builds on work by the ExLlamaV3/EXL3, QTIP, QuIP/QuIP#, GPTQ/LDLQ, FITQ, EXL3-KFC, Halogen, and CIRU authors. We gratefully acknowledge that foundation; our [lineage and technical differences](docs/LINEAGE.md) explain how HTR specializes the codebook, checkpoint format, and execution path for Strix Halo.
 
-[What's new in v0.3.1](#whats-new-in-v031) · [Calibration schema](docs/CALIBRATION_SCHEMA.md) · [Findings & evidence](docs/EVIDENCE.md) · [How it works](docs/METHODOLOGY.md) · [Get started](docs/USAGE.md) · [Format specification](docs/FORMAT.md) · [XDNA2 NPU (`SO4-3.00`)](docs/XDNA_SO4.md) · [Research & references](docs/REFERENCES.md)
+[What's new in v0.4.0](#whats-new-in-v040) · [What's new in v0.3.1](#whats-new-in-v031) · [Calibration schema](docs/CALIBRATION_SCHEMA.md) · [Findings & evidence](docs/EVIDENCE.md) · [How it works](docs/METHODOLOGY.md) · [Get started](docs/USAGE.md) · [Format specification](docs/FORMAT.md) · [XDNA2 NPU (`SO4-3.00` / `SO4-5.00`)](docs/XDNA_SO4.md) · [Research & references](docs/REFERENCES.md)
+
+## What's new in v0.4.0
+
+`v0.4.0` adds **two-sided Kronecker-Fisher wavefront encoding**, **zero-byte end-to-end logit-KL refit**, **layer-wide MoE input sign sharing**, **XDNA2 `SO4-5.00` (5.000 BPW) backbone quantization**, **Spark-X2.6 NPU support**, and **reference `M=1` `sudot4` GEMV kernels** — while keeping the **`HTR-W1` wire format 100% backward-compatible**:
+
+| Upgrade | What it does | How to use |
+|---|---|---|
+| **Two-sided Kronecker-Fisher wavefront BlockLDLQ & `H_out` capture** (`htr/twosided.py`, `htr/hout.py`) | Minimizes $\mathrm{tr}(H_{\text{out}} (W - \hat{W}) H_{\text{in}} (W - \hat{W})^T)$ over HTR's `16×16` Hadamard-rotated trellis blocks with dense, `128×128` block-diagonal, or diagonal `H_out`, 2D intra-tile CurveTQ curvature weighting, and zero-extra-capture dense residual-stream `H_out` reuse across all routed MoE `down_proj` experts — **zero `HTR-W1` wire change** (adapted from FITQ, Apache-2.0) | Dense: `htr-quantize ... --twosided [--hout path.pt] [--hout-samples 1]`<br>MoE: `python -m htr.moe_encode ... --hout-down hout_by_layer.pt` |
+| **Zero-byte post-pack end-to-end logit-KL scale & norm refit** (`htr/kl_refit.py`, `htr-kl-refit`) | Refits existing FP16 per-row trellis scales (`htr_scales`) with exact IEEE FP16 round-back and 1D norm weights (`*norm*.weight`) via single-epoch cosine teacher logit-KL distillation while keeping packed trellis codes (`htr_qweight`) and RHT signs (`htr_su`, `htr_sv`) **100% bit-identical** (inspired by EXL3-KFC, MIT; optional research `svh` mode) | `htr-kl-refit --teacher <bf16_dir> --quantized <htr_dir> --out <out_dir> --calib <corpus.txt>` |
+| **Layer-wide shared MoE expert input signs (`--shared-expert-su`)** (`htr/encode.py`, `htr/moe_encode.py`, `htr/xdna_so4.py`) | Shares one layer-wide input RHT sign vector `su` across all routed experts' `gate`/`up` projections while keeping independent per-expert output signs `sv`, enabling single-pass per-token `Act0` FWHT and `topk`-smaller activation scratch in MoE prefill runtimes (inspired by Halogen). Enforced via `PLAN.json` and chunk provenance checks | Pass `--shared-expert-su` or set `HTR_SHARED_EXPERT_SU=1` in `htr.moe_encode` (or `xdna_so4.make_layer_expert_su()`) |
+| **HTR-XDNA `SO4-5.00` (5.000 BPW, `V=2`) backbone codec & C Viterbi accelerator** (`htr/xdna_so4_k5.py`, `htr/csrc/htr_so4_k5.c`, [`docs/XDNA_SO4.md`](docs/XDNA_SO4.md)) | Extends the XDNA2 `L=11` `vldb.4x32` trellis format to **5.000 BPW** (**27.98 dB** Gaussian SQNR, ~`13.8×` lower MSE than `SO4-3.00`) in the exact same `16 KiB` hardware LUT footprint, with v4 calibration numerics (`allow_tf32=False`, FP64 Cholesky + `eigh` PSD guard, MaCa `2K/4K/8K` dual-stream GPTAQ, CurveTQ, QTIP seam, greedy Hessian-weighted row-scale refit) | Import `htr.xdna_so4_k5` for 100%-active dense NPU backbones (`LFM3-1.7B`, `LFM3-Omni-2B`, `Qwen4-35B-A3B` backbone) |
+| **Spark-X2.6 support for XDNA `SO4`** (`htr/xdna_so4.py`, PR #2 by `@ElderOrb`) | Adds GeGLU (`mlp_act`), slice partial RoPE (`--rope-style slice` / auto-detected `rope_rot`), fused `q_k_v_proj`, per-head output gate `self_attn.g_proj`, tied-embedding fallback (`model.embedding.weight`), and manifest metadata + unit tests | Automatic on Spark checkpoints in `htr-quantize-xdna` (or explicit `--rope-style slice`) |
+| **Reference `M=1` split-K `sudot4` INT8-activation GEMV** (`htr/csrc/htr_kernels.cu`, `htr/ops.py`) | Adds opt-in `v_dot4_i32_iu8` `M=1` GEMV paths (`HTR_SUDOT4=1` A8 and `HTR_SUDOT4=2` / `HTR_SUDOT4_RESIDUAL=1` A15 residual; `linear_sudot4()`) for `HTR-W1` while keeping `HTR_SUDOT4=0` (`fdot2`) as the unchanged default | Set `HTR_SUDOT4=1` or `HTR_SUDOT4=2` with `htr.ops.linear()` / `linear_sudot4()` |
+
+> **Repository scope & serving boundary:** **This repository quantizes; companion servers serve.** While `htr/ops.py`, `htr/csrc/htr_kernels.cu` (including the `v0.4.0` `sudot4` kernels), and `htr/vllm_plugin.py` remain here as reference `HTR-W1` packed-linear code, **going forward all new inference kernels and serving runtimes live in the dedicated serving repositories**:
+> - **[`HawgAuto/HTR-Loom-Serve`](https://github.com/HawgAuto/HTR-Loom-Serve)** — bare-host native C++20 GPU / GPU+NPU server for Strix Halo
+> - **[`HawgAuto/HTR-vllm`](https://github.com/HawgAuto/HTR-vllm)** — vLLM ROCm serving fork for `HTR-W1`
+> - **[`HawgAuto/HTR-XDNA-server-`](https://github.com/HawgAuto/HTR-XDNA-server-)** — XRT-independent, zero-GPU AMD XDNA2 NPU server (built with [HRX / Loom](https://github.com/ROCm/hrx-system))
 
 ## What's new in v0.3.1
 
-**The XDNA tooling release.** HTR brings hardware-native **3.000 BPW `SO4-3.00`** quantization to AMD XDNA2 / AIE2P NPUs, alongside the existing GPU-oriented `HTR-W1` codec.
+**The XDNA tooling release.** HTR brought hardware-native **3.000 BPW `SO4-3.00`** quantization to AMD XDNA2 / AIE2P NPUs, alongside the existing GPU-oriented `HTR-W1` codec.
 
 - **Quantize without a GPU:** `htr-quantize-xdna` combines a CPU encoder with an automatically compiled AVX-512 Viterbi / LDLQ C accelerator.
 - **Pack once, serve prefill and decode:** A unified `weights_so4.bin` slab, hardware-native `vldb.4x32` lookup table, and explicit checkpoint metadata target the AIE2P execution path.
-- **Go from weights to an API:** Export checkpoints for **[HTR-XDNA Server](https://github.com/HawgAuto/htr-xdna-server)**, the XRT-independent, zero-GPU text / multimodal / Decisions API server. Its NPU kernels and native runtime use **[HRX / Loom tooling](https://github.com/ROCm/hrx-system)**.
+- **Go from weights to an API:** Export checkpoints for **[HTR-XDNA Server](https://github.com/HawgAuto/HTR-XDNA-server-)**, the XRT-independent, zero-GPU text / multimodal / Decisions API server. Its NPU kernels and native runtime use **[HRX / Loom tooling](https://github.com/ROCm/hrx-system)**.
 - **Start with ready-made models:** Published LFM3-1.7B, LFM3-Omni-2B, and d1-Omni-2B SO4 checkpoints are linked in the [XDNA format and usage guide](docs/XDNA_SO4.md).
-- **Keep existing GPU checkpoints:** `SO4-3.00` is a separate companion format, not a change to `HTR-W1` or the `rdna24` decoders. The v0.3.0 encoder and calibration improvements remain available.
+- **Keep existing GPU checkpoints:** `SO4-3.00` is a separate companion format, not a change to `HTR-W1` or the `rdna24` decoders.
 
 ```bash
 htr-quantize-xdna --model /path/to/model --out /path/to/model-HTR-SO4 \
   --calib /path/to/calibration.txt --export-unified
 ```
 
-**This repository quantizes; the [companion server](https://github.com/HawgAuto/htr-xdna-server) serves.** Kernel generators, API routes, runtime scheduling, and server benchmarks belong there. See [release status](docs/RELEASE_STATUS.md) for the version boundaries.
-
 ## What's new in v0.3.0
 
-`v0.3.0` is a major precision and tooling upgrade for large Mixture-of-Experts (MoE) and hybrid-attention quantization — pairing **five controlled-ablation encoder/solver upgrades**, **NVIDIA CUDA cooperative Viterbi** alongside RDNA 3.5, and our complete **Multi-Scale True-BF16 Self-Gen Calibration Schema** while keeping the **`HTR-W1` wire format and `rdna24` decoders 100% unchanged and backward-compatible**:
+`v0.3.0` was a major precision and tooling upgrade for large Mixture-of-Experts (MoE) and hybrid-attention quantization — pairing **five controlled-ablation encoder/solver upgrades**, **NVIDIA CUDA cooperative Viterbi** alongside RDNA 3.5, and our complete **Multi-Scale True-BF16 Self-Gen Calibration Schema** while keeping the **`HTR-W1` wire format and `rdna24` decoders 100% unchanged and backward-compatible**:
 
 | Upgrade | Measured impact | How to use |
 |---|---|---|
@@ -44,7 +60,6 @@ htr-quantize-xdna --model /path/to/model --out /path/to/model-HTR-SO4 \
 | **Combined `v0.3.0` MoE recipe** (`CurveTQ` + `MaCa` + `softp_sq_blend`) | **-21.43% mean K3 proxy**, **-12.49% tail-expert MSE**, **-7.22% GSM8K math KL** (best across all 13 arms), **-4.19% MBPP code KL**, and **-3.21% assistant KL** at identical wire bytes | Locked default recipe for ERNIE-5.5 v3; validated via 13-arm controlled OLMoE ablation (see [Findings & evidence](docs/EVIDENCE.md)). |
 | **NVIDIA CUDA cooperative Viterbi** (`htr/vit_v2.py`) | Extends `v0.2.0`'s wave-cooperative DP + single-launch GPU backtracking & tail-biting mask to **NVIDIA CUDA (`sm_80`/`sm_86`/`sm_89`/`sm_90`)** with **100% bit-identity** to `k_group` — enabling fast multi-GPU cloud encoding on `A40` / `H100` / `RTX 3090` | Automatic via `viterbi_auto()` on both ROCm (`gfx1151`) and CUDA GPUs. |
 | **Chunked single-layer sensitivity screener** (`htr/k_screen.py`) | Memory-bounded single-layer BF16-swap $\Delta\text{KL}_L / \text{GiB}$ screener & greedy budget selector (`select_layers_for_budget()`) for principled selective `K3 -> K4` promotion | Import `htr.k_screen` to rank layers by KL gain per extra GiB. |
-| **Expanded verification** | **`139` CPU regression tests** covering CurveTQ, `softp_sq_blend`, MaCa, EBSS coverage, `k_screen`, cooperative Viterbi dispatch, seam, scale refit, and cache/reader identity | `python -m unittest discover -s tests -v` |
 
 > **Ablation discipline:** In our 13-arm controlled OLMoE ablation ([`docs/EVIDENCE.md`](docs/EVIDENCE.md)), we also tested QEP, GPTAQ, and aggressive assistant-token upweighting (`asst_alpha=1.0`). GPTAQ degraded assistant KL (`+1.34%`) and `delta_nll` (`+39%`) on sparse MoE, and `asst_alpha=1.0` hurt `wiki_test` (`+2.75%`), so they were intentionally left out of the default recipe.
 
@@ -61,40 +76,23 @@ To prove `HTR v0.3.0` end-to-end at frontier MoE scale, we quantized the full **
 | **`wikitext2_2048`** *(only `7.8%` Wiki calib across `297` articles)* | `65,504` | `2.145 -> 2.401` | `+0.11266` | `0.17119` | `89.24%` |
 
 - **Mean target K3 proxy error:** `0.00654` across all 42 MoE layers (`21,504` routed experts); **`lm_head` K5 proxy:** `0.00003` (`201,216 x 4,096`).
-- **Beats prior generations cleanly:** Recovers `v2`'s `code_4k` regression (`0.05546 -> 0.05257`), delivers the highest `agentic_hermes` top-1 agreement (`83.98%`) and cleanest `agentic_4k` perplexity (`1658.7` vs `v1` `2054.7` / `v2` `2096.5`), and matches `v2`'s exact `2.401` WikiText PPL while slashing WikiText calibration from `25%` (`78` articles) down to `7.8%` (`297` articles).
-- **Fits single-box AMD Strix Halo (128 GiB unified memory) at 1M context** with [`vLLM HTR`](https://github.com/HawgAuto/vllm-htr) alongside the bundled `5.14 GiB` 3-layer DSpark K2 speculative drafter.
+- **Fits single-box AMD Strix Halo (128 GiB unified memory) at 1M context** with [`HTR-vllm`](https://github.com/HawgAuto/HTR-vllm) or [`HTR-Loom-Serve`](https://github.com/HawgAuto/HTR-Loom-Serve) alongside the bundled `5.14 GiB` 3-layer DSpark K2 speculative drafter.
 
-### AMD XDNA2 NPU Codec (`HTR-SO4` / `SO4-3.00`)
+### AMD XDNA2 NPU Codecs (`SO4-3.00` & `SO4-5.00`)
 
-HTR now also ships the **`SO4-3.00` (3.000 BPW)** sign-separated 4D trellis quantizer and AVX-512 Viterbi/LDLQ C accelerator for **AMD XDNA2 / AIE2P NPUs** (`htr/xdna_so4.py`, `htr/csrc/htr_xdna_viterbi.c`, [`docs/XDNA_SO4.md`](docs/XDNA_SO4.md)):
+HTR ships both **`SO4-3.00` (3.000 BPW, `V=4`)** and **`SO4-5.00` (5.000 BPW, `V=2`)** sign-separated trellis quantizers and AVX-512 Viterbi/LDLQ C accelerators for **AMD XDNA2 / AIE2P NPUs** (`htr/xdna_so4.py`, `htr/xdna_so4_k5.py`, `htr/csrc/htr_xdna_viterbi.c`, `htr/csrc/htr_so4_k5.c`, [`docs/XDNA_SO4.md`](docs/XDNA_SO4.md)):
 
-- **Hardware-native `vldb.4x32` LUT:** `L=11` (`2,048` states, `16 KiB` duplicated-bank LUT), `K_shift=8`, `V=4` with 4 explicit sign bits (`(8+4)/4 = 3.000 BPW`), both-side RHT-128, 16-col Block-LDLQ + CurveTQ + GPTAQ, and a single unified weight slab shared bit-identically by decode and prefill.
-- **Zero-GPU CPU quantization:** Run `htr-quantize-xdna --model <hf_dir> --out <out_dir> --calib <corpus.txt> --export-unified` on CPU with automatic JIT compilation of `htr/csrc/htr_xdna_viterbi.c`.
-- **NPU serving runtime & published checkpoints:** Served zero-GPU on Strix Halo NPU via **[`HawgAuto/htr-xdna-server`](https://github.com/HawgAuto/htr-xdna-server)** with pre-quantized checkpoints [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4), [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4), and [`hstolte/d1-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/d1-Omni-2B-HTR-SO4).
-
-## What's new in v0.2.0
-
-`v0.2.0` upgrades the encoder's quality, speed, MoE calibration, and cache/reader safety while keeping the **HTR-W1 wire format and `rdna24` decoders 100% unchanged and backward-compatible**:
-
-| Improvement | Measured impact | How to use |
-|---|---|---|
-| **QTIP tail-biting seam (new CLI default)** | **−9.12%** matrix proxy error (200/200 MiMo-9B K3 matrices) and **−8.02% teacher KL** (`[-11.02%, -5.30%]`) at identical wire bytes *(old-seam control retained slightly lower corpus PPL; see [component status](docs/RELEASE_STATUS.md))* | Default in `htr.quantize`; pass `--seam htr` for legacy compatibility. Also opt-in via `--seam qtip` on `htr.encode_q38` and `htr.moe_encode`. |
-| **Wave-cooperative Viterbi + GPU backtrack (`htr/vit_v2.py`)** | **100% bit-identical** to `k_group` with measured Radeon 8060S (`gfx1151`) full-encode wall speedups of **~1.20× (K3)**, **~1.48× (K4)**, and **~2.90× (K5)** (zero scratch spills, halved SGPRs, single-launch GPU backtracking & in-place tail-biting mask, trimmed pass-1 buffers) | Automatic on `gfx1151` via `viterbi_auto`; override anytime with `HTR_VITERBI_IMPL=group` or `impl=`. |
-| **Opt-in fixed-path FP16 row-scale refit (`htr/scale_refit.py`)** | Refits FP16 row scales post-encode without altering codes or signs; default OFF on dense encodes (where dense QTIP+refit did not improve KL/PPL), beneficial on MoE experts | Pass `--scale-refit` (K2–K5) on `htr.quantize`, `htr.encode_q38`, or `htr.moe_encode` (recipe-safe cache/resume). |
-| **Router-weighted MoE Hessians (`htr/moe_encode.py`)** | Streaming FP32 `softp` + `--scale-refit` reduced held-out routed-expert squared output error by **−11.23% (K4)** and **−11.29% (K5)** vs hard routing (30/32 experts improved on the Qwen3.8 L2 testbed) | Opt-in `--hessian-mode {hard,softp,shrink}` (default `hard`, `--shrink-n0 1024`). |
-| **Cache provenance & reader-identity hardening** | Dense caches verify group seed/signs and SHA-256 weight/Hessian digests (**17.9 s** across 41.4 GiB on MiMo-9B); `htr.vllm_plugin` fails closed on non-`HTR-W1`/`rdna24` declarations; canonical layer-dir Hessian binding | Automatic on new dense caches; pass `--require-cache-inputs` to refuse unverified legacy caches. |
-| **Expanded verification** | **131 CPU regression tests** (up from 7) covering codec, seam, scale refit, cooperative dispatch, cache identity, reader guards, and Q38/MoE adapters | `python -m unittest discover -s tests -v` |
-
-See [component status](docs/RELEASE_STATUS.md) for the full v0.2.0 release notes and verified boundaries.
+- **Hardware-native `vldb.4x32` LUT:** `L=11` (`2,048` states, `16 KiB` duplicated-bank LUT), `K_shift=8`, both-side RHT-128, 16-col Block-LDLQ + CurveTQ + GPTAQ, and a single unified weight slab shared bit-identically by decode and prefill.
+- **Broad architecture coverage:** Supports standard Transformers, LFM3 / Omni multimodal models, and Spark-X2.6 (GeGLU, slice partial RoPE, fused `q_k_v_proj`, `g_proj`).
+- **NPU serving runtime & published checkpoints:** Served zero-GPU on Strix Halo NPU via **[`HawgAuto/HTR-XDNA-server-`](https://github.com/HawgAuto/HTR-XDNA-server-)** with pre-quantized checkpoints [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4), [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4), and [`hstolte/d1-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/d1-Omni-2B-HTR-SO4).
 
 ## What HTR brings
 
-- **A useful low-bit range.** K2–K5 trellis streams support different size/fidelity budgets, with per-tensor policies and retained-precision tensors where needed.
-- **Calibration-aware fidelity.** Randomized Hadamard transforms condition the weights; block-LDLQ feedback and tail-biting Viterbi search choose an encoding that accounts for the model's activation statistics.
-- **Compact, explicit storage.** HTR-W1 stores K bits per weight plus row scales and packed signs. Circular streams avoid a separate initial-state record for every tile.
-- **RDNA-oriented reconstruction.** The RDNA24 procedural codebook reconstructs values with integer multiply/add and byte-sum operations rather than a large per-weight codebook lookup.
-- **Packed execution for small batches.** HIP kernels reconstruct weights as they consume them, keeping the low-bit representation on the generation path instead of maintaining a full BF16 weight expansion.
-- **An inspectable toolchain.** CPU reference code, CUDA/HIP encoder sources, checkpoint tools, native kernel sources, format documentation, tests, and saved experimental data are all here.
+- **A useful low-bit range.** K2–K5 `HTR-W1` trellis streams for GPUs plus `SO4-3.00` and `SO4-5.00` codecs for XDNA2 NPUs, with per-tensor policies and retained-precision tensors where needed.
+- **Calibration-aware fidelity.** Randomized Hadamard transforms condition the weights; one-sided or two-sided Kronecker-Fisher block-LDLQ feedback, tail-biting Viterbi search, and zero-byte post-pack logit-KL refit preserve teacher distributions.
+- **Compact, explicit storage.** `HTR-W1` stores K bits per weight plus FP16 row scales and packed signs. Circular streams avoid a separate initial-state record for every tile.
+- **RDNA & XDNA2 hardware alignment.** `RDNA24` procedural reconstruction avoids large per-weight lookup tables on GPU; `SO4` targets AIE2P's `16 KiB` `vldb.4x32` hardware LUT on NPU.
+- **An inspectable toolchain.** CPU reference code, CUDA/HIP encoder sources, AVX-512 C accelerators, checkpoint tools, format documentation, tests, and saved experimental data are all here.
 
 ![HTR pipeline: condition weights using calibration and Hadamard transforms, encode with block-LDLQ and Viterbi, then reconstruct for GEMV or GEMM.](media/method-map.png)
 
@@ -115,48 +113,40 @@ Teacher KL measures distribution fidelity, not task accuracy; target bpw covers 
 
 [Explore the chart and full measurements →](docs/EVIDENCE.md)
 
-## Where HTR fits best
-
-**Bandwidth-bound local generation.** When reading weights dominates a small-batch decode step, compact storage and fused reconstruction can reduce the work spent moving those weights.
-
-**Memory-constrained model deployment.** Large matrices need only a small sign/scale overhead beyond their nominal K-bit streams. Tensor-level policy keeps sensitive or unsupported components in a suitable representation rather than forcing one precision everywhere.
-
-**Quantization and runtime development.** The reference implementation and explicit wire format let you inspect an encoding, check reconstruction, measure the result, and build a consuming runtime against a defined contract.
-
 ## Get started
 
 Use a Python environment with PyTorch, Safetensors, and Transformers installed for your platform. Keep your existing platform-specific ROCm/CUDA PyTorch build.
 
 ```bash
-git clone https://github.com/HawgAuto/HTR.git
-cd HTR
+git clone https://github.com/HawgAuto/HTR-HaloTrellis-Quantizer.git
+cd HTR-HaloTrellis-Quantizer
 python -m pip install --no-build-isolation --no-deps .
 python -m unittest discover -s tests -v
 python -m htr.quantize --help
 ```
 
-The CPU regression tests run without a GPU and include a real matrix encode → safetensors → reopen → decode round trip. [Usage](docs/USAGE.md) covers the matrix API, checkpoint encoding, calibration, output heads, and architecture-specific adapters.
+The CPU regression tests run without a GPU and include real matrix encode → safetensors → reopen → decode round trips, two-sided Kronecker-Fisher wavefront checks, zero-byte logit-KL refit checks, shared-expert sign provenance checks, and XDNA `SO4` C/NumPy parity checks. [Usage](docs/USAGE.md) covers the matrix API, checkpoint encoding, calibration, output heads, and architecture-specific adapters.
 
-**Current release: v0.3.1.** The repository includes experimental packed-linear/vLLM integration; a supported HTR loader is required for model serving. See [component status](docs/RELEASE_STATUS.md) for the verified paths and native-runtime work. Model weights and calibration datasets are not bundled.
+**Current release: v0.4.0.** See [component status](docs/RELEASE_STATUS.md) for the full release history (`v0.1.0-rc.1` through `v0.4.0`), verified paths, and companion serving boundaries. Model weights and calibration datasets are not bundled.
 
 ## Explore the implementation
 
 | Area | Entry points |
 |---|---|
-| W1 packing, codebook, transforms, reference decoding | [`htr/wire.py`](htr/wire.py) · [Format](docs/FORMAT.md) |
-| XDNA2 NPU `SO4-3.00` codec, Viterbi C accelerator, slab packer | [`htr/xdna_so4.py`](htr/xdna_so4.py) · [`htr/csrc/htr_xdna_viterbi.c`](htr/csrc/htr_xdna_viterbi.c) · [XDNA SO4 Spec](docs/XDNA_SO4.md) |
-| Hessian-aware grouping, encoding, and scale refit | [`htr/encode.py`](htr/encode.py) · [`htr/scale_refit.py`](htr/scale_refit.py) · [Methodology](docs/METHODOLOGY.md) |
-| Reference and cooperative Viterbi search | [`htr/reference.py`](htr/reference.py) · [`htr/vit_v2.py`](htr/vit_v2.py) |
-| Checkpoint conversion, heads, and MoE/Q38 adapters | [`htr/quantize.py`](htr/quantize.py) · [`htr/lmhead.py`](htr/lmhead.py) · [`htr/encode_q38.py`](htr/encode_q38.py) · [`htr/moe_encode.py`](htr/moe_encode.py) |
-| Packed-linear execution and vLLM plugin | [`htr/ops.py`](htr/ops.py) · [`htr/csrc/`](htr/csrc/) · [`htr/vllm_plugin.py`](htr/vllm_plugin.py) |
+| `HTR-W1` packing, codebook, transforms, reference decoding | [`htr/wire.py`](htr/wire.py) · [Format](docs/FORMAT.md) |
+| XDNA2 NPU `SO4-3.00` & `SO4-5.00` codecs, C Viterbi accelerators, slab packer | [`htr/xdna_so4.py`](htr/xdna_so4.py) · [`htr/xdna_so4_k5.py`](htr/xdna_so4_k5.py) · [`htr/csrc/htr_xdna_viterbi.c`](htr/csrc/htr_xdna_viterbi.c) · [`htr/csrc/htr_so4_k5.c`](htr/csrc/htr_so4_k5.c) · [XDNA SO4 Spec](docs/XDNA_SO4.md) |
+| One-sided & two-sided Kronecker-Fisher encoding, `H_out` capture, scale & KL refit | [`htr/encode.py`](htr/encode.py) · [`htr/twosided.py`](htr/twosided.py) · [`htr/hout.py`](htr/hout.py) · [`htr/scale_refit.py`](htr/scale_refit.py) · [`htr/kl_refit.py`](htr/kl_refit.py) · [Methodology](docs/METHODOLOGY.md) |
+| Reference and cooperative Viterbi search (ROCm & CUDA) | [`htr/reference.py`](htr/reference.py) · [`htr/vit_v2.py`](htr/vit_v2.py) |
+| Checkpoint conversion, heads, sensitivity screening, and MoE/Q38 adapters | [`htr/quantize.py`](htr/quantize.py) · [`htr/lmhead.py`](htr/lmhead.py) · [`htr/k_screen.py`](htr/k_screen.py) · [`htr/encode_q38.py`](htr/encode_q38.py) · [`htr/moe_encode.py`](htr/moe_encode.py) |
+| Reference `HTR-W1` packed-linear kernels & experimental vLLM plugin *(frozen scope; new serving kernels live in companion servers)* | [`htr/ops.py`](htr/ops.py) · [`htr/csrc/htr_kernels.cu`](htr/csrc/htr_kernels.cu) · [`htr/vllm_plugin.py`](htr/vllm_plugin.py) |
 | Research & references | [Published research & citations](docs/REFERENCES.md) · [Lineage](docs/LINEAGE.md) |
 | Results and reproducible checks | [Findings](docs/EVIDENCE.md) · [Case study](docs/case-studies/dense-9b.md) · [`evidence/`](evidence/) · [`tests/`](tests/) |
 
 ## Research & references
 
-HTR's codec, solver, and multi-scale MoE calibration pipeline draw directly from published quantization research — including **GPTQ** ([arXiv:2210.17323](https://arxiv.org/abs/2210.17323)), **QuIP / QuIP#** ([arXiv:2307.13304](https://arxiv.org/abs/2307.13304), [arXiv:2402.04396](https://arxiv.org/abs/2402.04396)), **QTIP** ([arXiv:2406.11235](https://arxiv.org/abs/2406.11235)), **CurveTQ** ([arXiv:2610.09212](https://arxiv.org/abs/2610.09212)), **MaCa** ([arXiv:2602.07465](https://arxiv.org/abs/2602.07465)), **MoEQuant** ([arXiv:2505.03804](https://arxiv.org/abs/2505.03804)), **Self-Calibration** ([arXiv:2410.17170](https://arxiv.org/abs/2410.17170)), and controlled ablations against **GPTAQ** ([arXiv:2504.02692](https://arxiv.org/abs/2504.02692)) and **QEP** ([arXiv:2504.09629](https://arxiv.org/abs/2504.09629)).
+HTR's codec, solver, and multi-scale MoE calibration pipeline draw directly from published quantization research — including **GPTQ** ([arXiv:2210.17323](https://arxiv.org/abs/2210.17323)), **QuIP / QuIP#** ([arXiv:2307.13304](https://arxiv.org/abs/2307.13304), [arXiv:2402.04396](https://arxiv.org/abs/2402.04396)), **QTIP** ([arXiv:2406.11235](https://arxiv.org/abs/2406.11235)), **CurveTQ** ([arXiv:2610.09212](https://arxiv.org/abs/2610.09212)), **MaCa** ([arXiv:2602.07465](https://arxiv.org/abs/2602.07465)), **MoEQuant** ([arXiv:2505.03804](https://arxiv.org/abs/2505.03804)), **Self-Calibration** ([arXiv:2410.17170](https://arxiv.org/abs/2410.17170)), **FITQ** (two-sided Kronecker-Fisher wavefront LDLQ), **EXL3-KFC** (post-pack logit-KL refit), and controlled ablations against **GPTAQ** ([arXiv:2504.02692](https://arxiv.org/abs/2504.02692)) and **QEP** ([arXiv:2504.09629](https://arxiv.org/abs/2504.09629)).
 
-See **[`docs/REFERENCES.md`](docs/REFERENCES.md)** for the full paper-to-code mapping table and **[`docs/LINEAGE.md`](docs/LINEAGE.md)** for open-source lineage (`EXL3`, `exlr8`).
+See **[`docs/REFERENCES.md`](docs/REFERENCES.md)** for the full paper-to-code mapping table and **[`docs/LINEAGE.md`](docs/LINEAGE.md)** for open-source lineage (`EXL3`, `exlr8`, `FITQ`, `EXL3-KFC`, `Halogen`, `CIRU`).
 
 ## Acknowledgments and license
 

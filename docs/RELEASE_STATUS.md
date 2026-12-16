@@ -1,6 +1,18 @@
 # HTR component status
 
-## v0.3.1 (Current): XDNA2 tooling
+## v0.4.0 (Current): Two-sided Kronecker-Fisher encoding, zero-byte logit-KL refit, `SO4-5.00`, and Spark-X2.6
+
+- **Two-sided Kronecker-Fisher wavefront BlockLDLQ & `H_out` capture (`htr/twosided.py`, `htr/hout.py`, `htr/quantize.py`, `htr/moe_encode.py`):** Opt-in `--twosided` / `--hout` / `--hout-samples` (dense) and `--hout-down` (MoE routed `down_proj` residual-stream sharing) minimizing $\mathrm{tr}(H_{\text{out}} (W - \hat{W}) H_{\text{in}} (W - \hat{W})^T)$ across `16×16` Hadamard-rotated trellis tiles with dense, `128×128` block-diagonal, or diagonal `H_out`, 2D intra-tile CurveTQ weighting, and zero `HTR-W1` wire change (adapted from FITQ, Apache-2.0).
+- **Zero-byte post-pack end-to-end logit-KL refit (`htr/kl_refit.py`, `htr-kl-refit`):** Single-epoch cosine teacher logit-KL distillation optimizing existing FP16 `htr_scales` (exact IEEE FP16 round-back, 0 extra bytes) and 1D norm weights while keeping packed `htr_qweight` codes and `htr_su`/`htr_sv` signs 100% bit-identical (inspired by EXL3-KFC, MIT; optional `svh` research mode).
+- **Layer-wide shared MoE expert input signs (`--shared-expert-su` / `HTR_SHARED_EXPERT_SU=1`):** Implemented across `htr/encode.py`, `htr/moe_encode.py` (with `PLAN.json` and chunk provenance guards), and `htr/xdna_so4.py` (`make_layer_expert_su()`), enabling single-pass per-token `Act0` FWHT and `topk`-smaller activation scratch in MoE prefill runtimes (inspired by Halogen).
+- **XDNA2 `SO4-5.00` (5.000 BPW, `V=2`) backbone codec (`htr/xdna_so4_k5.py`, `htr/csrc/htr_so4_k5.c`):** Extends the `L=11` `vldb.4x32` trellis format to 5.000 BPW (`27.98 dB` Gaussian SQNR, ~`13.8×` lower MSE than `SO4-3.00`) in the same `16 KiB` hardware LUT footprint, with v4 calibration numerics (`allow_tf32=False`, FP64 Cholesky + `eigh` PSD guard, MaCa `2K/4K/8K` dual-stream GPTAQ, CurveTQ, QTIP seam, greedy Hessian-weighted row-scale refit).
+- **Spark-X2.6 support in `htr/xdna_so4.py` (PR #2 by `@ElderOrb`):** GeGLU (`mlp_act`), slice partial RoPE (`--rope-style slice` / auto-detected `rope_rot`), fused `q_k_v_proj`, per-head output gate `self_attn.g_proj`, tied-embedding fallback (`model.embedding.weight`), and unit tests.
+- **Reference `M=1` split-K `sudot4` (`v_dot4_i32_iu8`) GEMV (`htr/csrc/htr_kernels.cu`, `htr/ops.py`):** Opt-in `HTR_SUDOT4=1` (A8) and `HTR_SUDOT4=2` / `HTR_SUDOT4_RESIDUAL=1` (A15 residual) `M=1` paths; `HTR_SUDOT4=0` (`fdot2`) remains the unchanged default.
+- **Inference kernel scope boundary:** `htr/ops.py`, `htr/csrc/htr_kernels.cu`, and `htr/vllm_plugin.py` remain in this repository through `v0.4.0` as reference `HTR-W1` packed-linear code; going forward, new inference kernels and serving runtimes belong in the dedicated serving repos (`HTR-Loom-Serve`, `HTR-vllm`, `HTR-XDNA-server-`).
+- **Compatibility:** `HTR-W1` wire format is 100% unchanged and backward-compatible with `v0.2.0`, `v0.3.0`, and `v0.3.1`.
+- **Regression verification:** CPU-only `python -m unittest discover -s tests -v`: **161 tests run, 158 passed, 3 skipped** (the 3 skipped tests are GPU-only `sudot4` numerical parity tests in `tests/test_sudot4_gemv.py`).
+
+## v0.3.1: XDNA2 tooling
 
 - **NPU companion codec:** `SO4-3.00` is a sign-separated 4D trellis representation targeting AMD XDNA2 / AIE2P at 3.000 BPW for the packed weight slab. Auxiliary tensors and metadata are additional storage.
 - **CPU quantization CLI:** `htr-quantize-xdna` (`htr/xdna_so4.py`) with the JIT-compiled C Viterbi / LDLQ accelerator (`htr/csrc/htr_xdna_viterbi.c`).

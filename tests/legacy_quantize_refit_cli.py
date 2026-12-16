@@ -282,6 +282,9 @@ class MainCli(unittest.TestCase):
                     self.assertEqual(new[name], old[name], (a, name))
             rn, ro = json.loads(new["htr_report.json"]), json.loads(old["htr_report.json"])
             self.assertIs(rn["args"].pop("scale_refit"), False)
+            self.assertIs(rn["args"].pop("twosided"), False)
+            self.assertIsNone(rn["args"].pop("hout"))
+            self.assertEqual(rn["args"].pop("hout_samples"), 1)
             for r in (rn, ro):
                 for k in ("out", "save_fake", "cache"):
                     r["args"].pop(k)

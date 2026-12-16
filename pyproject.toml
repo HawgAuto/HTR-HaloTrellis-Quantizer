@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "halo-trellis"
-version = "0.3.1"
+version = "0.4.0"
 description = "HTR: low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,12 +13,13 @@ authors = [{name = "HawgAuto contributors"}]
 dependencies = ["torch>=2.6", "safetensors>=0.5", "transformers>=5.10.2"]
 
 [project.urls]
-Repository = "https://github.com/HawgAuto/HTR"
+Repository = "https://github.com/HawgAuto/HTR-HaloTrellis-Quantizer"
 
 [project.scripts]
 htr-quantize = "htr.quantize:main"
 htr-lmhead = "htr.lmhead:main"
 htr-quantize-xdna = "htr.xdna_so4:main"
+htr-kl-refit = "htr.kl_refit:main"
 
 [project.entry-points."vllm.general_plugins"]
 htr = "htr.vllm_plugin:register"
