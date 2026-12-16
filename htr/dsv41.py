@@ -14,7 +14,7 @@ Key architecture invariants (verified from deepseek-ai/DeepSeek-V4.1-Flash-1214 
 import math
 import torch
 
-from . import encode, vit_v2, wire
+from . import encode, hout, twosided, vit_v2, wire
 
 # DeepSeek-V4.1-Flash-1214 canonical dimensions
 DSV41_HIDDEN = 5120
@@ -334,6 +334,7 @@ def encode_dsv41_moe_layer(
     k4_row,
     layer_id,
     *,
+    H_out_w2=None,
     shared_layer_su=True,
     seam="qtip",
     intra_block_curv=True,
@@ -389,16 +390,30 @@ def encode_dsv41_moe_layer(
             scale_refit=scale_refit,
             intra_block_curv=intra_block_curv,
         )[0]
-        out2 = encode.encode_group(
-            [dict(W=w2, H=Hw2)],
-            K=K_rate,
-            seed=seed_base + 10007 * int(layer_id) + 37 * e + 19,
-            shared_su=False,
-            damp=damp,
-            seam=seam,
-            scale_refit=scale_refit,
-            intra_block_curv=intra_block_curv,
-        )[0]
+        if H_out_w2 is not None:
+            ho2 = hout.to_block_diag_128(H_out_w2).to(device=device, dtype=torch.float32)
+            out2 = twosided.encode_twosided_group(
+                [dict(W=w2, H=Hw2, H_out=ho2)],
+                K=K_rate,
+                seed=seed_base + 10007 * int(layer_id) + 37 * e + 19,
+                shared_su=False,
+                damp_in=damp,
+                damp_out=damp,
+                seam=seam,
+                scale_refit=scale_refit,
+                curv2d=intra_block_curv,
+            )[0]
+        else:
+            out2 = encode.encode_group(
+                [dict(W=w2, H=Hw2)],
+                K=K_rate,
+                seed=seed_base + 10007 * int(layer_id) + 37 * e + 19,
+                shared_su=False,
+                damp=damp,
+                seam=seam,
+                scale_refit=scale_refit,
+                intra_block_curv=intra_block_curv,
+            )[0]
         w13_qws.append(out13["qweight"])
         w13_scales.append(out13["scales"])
         w13_sus.append(out13["su"])

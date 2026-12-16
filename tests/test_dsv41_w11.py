@@ -4,7 +4,7 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from htr import dsv41, encode, scale_refit, vit_v2, wire
+from htr import dsv41, encode, hout, kl_refit, scale_refit, twosided, vit_v2, wire
 
 
 class TestDSV41LoadersAndPlan(unittest.TestCase):
@@ -172,6 +172,46 @@ class TestEndToEndFractionalEncodeAndDSV41MoE(unittest.TestCase):
         for i in range(len(snrs) - 1):
             self.assertGreater(snrs[i], snrs[i + 1] + 1.0)
 
+
+    def test_twosided_and_kl_refit_fractional_k(self):
+        encode.VITERBI = vit_v2.viterbi_auto
+        g = torch.Generator().manual_seed(314)
+        m, n = 256, 256
+        W = (torch.randn(m, n, generator=g) * 0.05).cuda()
+        X = torch.randn(512, n, generator=g).cuda()
+        H_in = (X.T @ X) / 512.0
+        # Anisotropic 128x128 block-diagonal output Fisher H_out
+        G_out = torch.randn(512, m, generator=g).cuda()
+        G_out[:, :128] *= 4.0
+        H_out = hout.to_block_diag_128((G_out.T @ G_out) / 512.0)
+
+        for K in (1.0, 1.5, 2.5):
+            out_2s = twosided.encode_twosided_group(
+                [dict(W=W, H=H_in, H_out=H_out)],
+                K=K, seed=77, seam="qtip", scale_refit=True, curv2d=True,
+            )[0]
+            self.assertEqual(tuple(out_2s["qweight"].shape), (m // 16, n // 16, wire.words_per_tile(K)))
+            W_dec = wire.dequant(out_2s["qweight"].cuda(), out_2s["scales"].cuda(),
+                                 out_2s["su"].cuda(), out_2s["sv"].cuda())
+            self.assertTrue(torch.equal(W_dec, out_2s["What"]))
+
+        # Verify zero-byte kl_refit differentiable wrapper on K=1.50 packed linear
+        out_15 = twosided.encode_twosided_group(
+            [dict(W=W, H=H_in, H_out=H_out)],
+            K=1.5, seed=77, seam="qtip", scale_refit=False, curv2d=True,
+        )[0]
+        mod = kl_refit.HTRScaleRefitLinear(out_15, mode="htr_scales", device="cuda")
+        opt = torch.optim.Adam(mod.parameters(), lr=1e-2)
+        x_cal = X[:32].bfloat16()
+        y_tgt = (x_cal.float() @ W.T).bfloat16()
+        loss0 = F.mse_loss(mod(x_cal).float(), y_tgt.float()).item()
+        for _ in range(15):
+            opt.zero_grad()
+            loss = F.mse_loss(mod(x_cal).float(), y_tgt.float())
+            loss.backward()
+            opt.step()
+        loss1 = F.mse_loss(mod(x_cal).float(), y_tgt.float()).item()
+        self.assertLess(loss1, loss0, f"kl_refit did not reduce loss at K=1.50 ({loss0} -> {loss1})")
 
 if __name__ == "__main__":
     unittest.main()

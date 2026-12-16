@@ -428,7 +428,7 @@ def encode_twosided_group(
     with _no_tf32():
         for p in P:
             R = p["R"]
-            qw = wire.pack_states(p["S"].reshape(-1, 256), K).reshape(R, C, 8 * K)
+            qw = wire.pack_states(p["S"].reshape(-1, 256), K).reshape(R, C, wire.words_per_tile(K))
             W_rec = wire.blk_had_cols_T(p["Q"].T.contiguous()).T
             W_rec = wire.blk_had_cols_T(W_rec.contiguous())
             What = (W_rec * p["sv"][:, None] * p["su"][None, :]).contiguous()

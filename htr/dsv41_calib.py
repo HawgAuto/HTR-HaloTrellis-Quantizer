@@ -17,7 +17,7 @@ from collections import OrderedDict
 import torch
 from safetensors import safe_open
 
-from . import dsv41, wire
+from . import dsv41, hout, wire
 
 MACA_WEIGHTS_DEFAULT = {"2k": 0.50, "4k": 0.28, "8k": 0.22}
 
@@ -154,6 +154,9 @@ class DSV41LayerCalibState:
         self.H_w13 = torch.zeros((n_experts, hidden, hidden), dtype=torch.float64, device=device)
         self.H_w2 = torch.zeros((n_experts, inter, inter), dtype=torch.float64, device=device)
         self.n_eff = torch.zeros((n_experts,), dtype=torch.float64, device=device)
+        # 128x128 block-diagonal output Fisher H_out for dense trunk + zero-extra-cost MoE w2 sharing (htr/hout.py)
+        self.hout_blocks = {}
+        self.hout_tokens = {}
 
     def add_dense(self, name, x):
         x2 = x.reshape(-1, x.shape[-1]).double()
@@ -165,6 +168,22 @@ class DSV41LayerCalibState:
         o_flat = o_grouped.reshape(-1, self.o_groups, o_grouped.shape[-1])
         for gi in range(self.o_groups):
             self.add_dense(f"attn.wo_a.g{gi}", o_flat[:, gi, :])
+
+    def add_hout(self, name, grad_y):
+        """Accumulate 128x128 block-diagonal sampled-label Fisher H_out [m//128, 128, 128] from grad_y [..., m].
+        For MoE residual stream, call add_hout('moe_residual', grad_y) once per layer to feed all 384 routed w2."""
+        g2 = grad_y.reshape(-1, grad_y.shape[-1]).double()
+        m = g2.shape[1]
+        assert m % 128 == 0, f"H_out dim m={m} must divide 128"
+        nb = m // 128
+        gb = g2.reshape(-1, nb, 128)  # [N, nb, 128]
+        # Batched outer product per 128-block: [nb, 128, 128]
+        blk = torch.einsum("nbi,nbj->bij", gb, gb)
+        if name not in self.hout_blocks:
+            self.hout_blocks[name] = torch.zeros((nb, 128, 128), dtype=torch.float64, device=g2.device)
+            self.hout_tokens[name] = 0
+        self.hout_blocks[name].add_(blk)
+        self.hout_tokens[name] += int(g2.shape[0])
 
     def add_routed_expert(self, expert_id, x_e, z_e_weighted, w_route_e):
         """Accumulate w13 (weighted by w_route^2) and w2 (already multiplied by w_route -> NO double-weight!)."""
@@ -182,8 +201,14 @@ class DSV41LayerCalibState:
         # Importance score per expert = N_eff * tr(H_w13) for global knapsack rate allocation
         tr13 = H13_fin.diagonal(dim1=-2, dim2=-1).sum(dim=-1).double()
         scores = (self.n_eff.cpu().double() * tr13).float()
+        hout_out = {}
+        for k, Hb in self.hout_blocks.items():
+            cnt = max(self.hout_tokens[k], 1)
+            Hb_sym = 0.5 * (Hb + Hb.transpose(1, 2)) / float(cnt)
+            hout_out[k] = Hb_sym.float().cpu()
         return dict(
             dense=dense_out,
+            hout=hout_out,
             H_w13=H13_fin,
             H_w2=H2_fin,
             n_eff=self.n_eff.cpu().float(),

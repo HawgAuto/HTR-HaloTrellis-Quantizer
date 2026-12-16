@@ -17,7 +17,7 @@ import os
 import torch
 from safetensors.torch import save_file
 
-from . import dsv41, dsv41_calib, encode, vit_v2, wire
+from . import dsv41, dsv41_calib, encode, hout, kl_refit, twosided, vit_v2, wire
 
 
 def _sha256_file(path):
@@ -28,19 +28,35 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def encode_dense_module_w11(W, H, K, seed, *, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
-    """Encode one dense/shared/head module in HTR-W1.1 with scale_refit=False (HTR dense invariant)."""
+def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
+    """Encode one dense/shared/head module in HTR-W1.1 (two-sided Kronecker-Fisher when H_out given; scale_refit=False)."""
     encode.VITERBI = vit_v2.viterbi_auto
-    out = encode.encode_group(
-        [dict(W=W.to(device=device, dtype=torch.float32), H=H.to(device=device, dtype=torch.float32))],
-        K=K,
-        seed=seed,
-        shared_su=False,
-        damp=damp,
-        seam=seam,
-        scale_refit=False,  # CRITICAL HTR invariant: dense/trunk/shared/head keep scale_refit OFF!
-        intra_block_curv=intra_block_curv,
-    )[0]
+    Wf = W.to(device=device, dtype=torch.float32)
+    Hf = H.to(device=device, dtype=torch.float32)
+    if H_out is not None:
+        Hof = hout.to_block_diag_128(H_out).to(device=device, dtype=torch.float32)
+        out = twosided.encode_twosided_group(
+            [dict(W=Wf, H=Hf, H_out=Hof)],
+            K=K,
+            seed=seed,
+            shared_su=False,
+            damp_in=damp,
+            damp_out=damp,
+            seam=seam,
+            scale_refit=False,  # CRITICAL HTR invariant: dense/trunk/shared/head keep scale_refit OFF!
+            curv2d=intra_block_curv,
+        )[0]
+    else:
+        out = encode.encode_group(
+            [dict(W=Wf, H=Hf)],
+            K=K,
+            seed=seed,
+            shared_su=False,
+            damp=damp,
+            seam=seam,
+            scale_refit=False,  # CRITICAL HTR invariant: dense/trunk/shared/head keep scale_refit OFF!
+            intra_block_curv=intra_block_curv,
+        )[0]
     return dict(
         qweight=out["qweight"].cpu(),
         scales=out["scales"].cpu(),
@@ -49,14 +65,15 @@ def encode_dense_module_w11(W, H, K, seed, *, seam="qtip", intra_block_curv=True
     )
 
 
-def encode_wo_a_grouped_w11(wo_a_W, wo_a_Hs, K=4, seed_base=50000, *, o_groups=dsv41.DSV41_O_GROUPS,
-                            seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
+def encode_wo_a_grouped_w11(wo_a_W, wo_a_Hs, K=4, seed_base=50000, *, wo_a_H_outs=None,
+                            o_groups=dsv41.DSV41_O_GROUPS, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
     """Encode block-diagonal Attention wo_a as `o_groups` independent HTR-W1.1 matrices (never crossing groups)."""
     groups = dsv41.split_wo_a_groups(wo_a_W, o_groups=o_groups)
     tensors = {}
     for gi, (Wg, Hg) in enumerate(zip(groups, wo_a_Hs)):
+        H_out_g = None if wo_a_H_outs is None else wo_a_H_outs[gi]
         res = encode_dense_module_w11(
-            Wg, Hg, K=K, seed=seed_base + 97 * gi,
+            Wg, Hg, K=K, seed=seed_base + 97 * gi, H_out=H_out_g,
             seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
         )
         for k, v in res.items():
@@ -88,6 +105,8 @@ def run_synthetic_smoke(out_dir, device="cuda"):
         st.add_dense("attn.wo_b", torch.randn(128, o_groups * o_rank, generator=g))
         st.add_dense("shared_experts.w13", x)
         st.add_dense("shared_experts.w2", torch.randn(128, inter, generator=g))
+        st.add_hout("attn.wo_b", torch.randn(128, hidden, generator=g))
+        st.add_hout("moe_residual", torch.randn(128, hidden, generator=g))
         for e in range(E):
             w_r = torch.rand(32, generator=g) * 1.5
             z_w = w_r[:, None] * torch.randn(32, inter, generator=g)
@@ -101,8 +120,12 @@ def run_synthetic_smoke(out_dir, device="cuda"):
     maca_H13 = dsv41_calib.combine_maca_hessians({"2k": fin2["H_w13"], "4k": fin4["H_w13"]}, {"2k": 0.6, "4k": 0.4})
     maca_H2 = dsv41_calib.combine_maca_hessians({"2k": fin2["H_w2"], "4k": fin4["H_w2"]}, {"2k": 0.6, "4k": 0.4})
 
-    # Save dense Hessians for zero-recalibration Phase-2 SO4 swaps
-    torch.save(maca_dense, os.path.join(out_dir, "hessians_dense", "layer_00.pt"))
+    maca_hout = {
+        k: dsv41_calib.combine_maca_hessians({"2k": fin2["hout"][k], "4k": fin4["hout"][k]}, {"2k": 0.6, "4k": 0.4})
+        for k in fin2["hout"]
+    }
+    # Save dense H_in + H_out for zero-recalibration Phase-2 SO4 swaps
+    torch.save({"H_in": maca_dense, "H_out": maca_hout}, os.path.join(out_dir, "hessians_dense", "layer_00.pt"))
 
     # 2. Encode locked K5/K4 dense trunk (K5 on wq_a/wkv/wo_b; K4 on wq_b/wo_a.g0..1)
     dense_tensors = {}
@@ -113,7 +136,7 @@ def run_synthetic_smoke(out_dir, device="cuda"):
         ("attn.wo_b", (hidden, o_groups * o_rank), dsv41.DSV41_BACKBONE_K["attn.wo_b"]),
     ]:
         W = torch.randn(*shape, generator=g) * 0.04
-        res = encode_dense_module_w11(W, maca_dense[name], K=K, seed=1001, device=device)
+        res = encode_dense_module_w11(W, maca_dense[name], K=K, seed=1001, H_out=maca_hout.get(name), device=device)
         for tk, tv in res.items():
             dense_tensors[f"layers.0.{name}.htr_{tk}"] = tv
 
@@ -152,8 +175,19 @@ def run_synthetic_smoke(out_dir, device="cuda"):
 
     moe_packed = dsv41.encode_dsv41_moe_layer(
         experts, maca_H13, maca_H2, k4_row, layer_id=0,
+        H_out_w2=maca_hout["moe_residual"],
         shared_layer_su=True, seam="qtip", intra_block_curv=True, scale_refit=True, device=device,
     )
+    # Smoke-test zero-byte kl_refit wrapper on a fractional-K (K1.50) routed expert slice from the pool!
+    e_refit_idx = 2  # k4=6 (K1.50)
+    qw_15 = wire.slice_moe_expert_qweight(moe_packed["w2_qweight_pool"], moe_packed["w2_meta"], e_refit_idx, hidden // 16, inter // 16)
+    mod_refit = kl_refit.HTRScaleRefitLinear(
+        dict(qweight=qw_15, scales=moe_packed["w2_scales"][e_refit_idx],
+             su=moe_packed["w2_su"][e_refit_idx], sv=moe_packed["w2_sv"][e_refit_idx]),
+        mode="htr_scales", device=device,
+    )
+    y_kl_check = mod_refit(torch.randn(4, inter, device=device, dtype=torch.bfloat16))
+    assert tuple(y_kl_check.shape) == (4, hidden) and torch.isfinite(y_kl_check).all()
     moe_tensors = {
         "layers.0.ffn.experts.w13.qweight_pool": moe_packed["w13_qweight_pool"],
         "layers.0.ffn.experts.w13.meta": moe_packed["w13_meta"],
@@ -180,6 +214,8 @@ def run_synthetic_smoke(out_dir, device="cuda"):
             "draft": {"codec": "htr_w11", "swap_target": "so4_k2", "files": {}},
             "engram_ssd": {"codec": "lm4_nvme", "files": {}},
         },
+        "twosided_hout_w2": True,
+        "kl_refit_ready": True,
         "hessians_dense_preserved": True,
     }
     mpath = os.path.join(out_dir, "manifest.json")
