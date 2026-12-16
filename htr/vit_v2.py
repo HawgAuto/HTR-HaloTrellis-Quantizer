@@ -867,7 +867,7 @@ def viterbi_auto(x, w, cb, K, tailbite=True, seam="htr", impl=None):
     with torch.no_grad():
         if _is_frac_rate(K):
             if impl is None and not _EXPLICIT_IMPL and IMPL == "group" and x.is_cuda and w.device == x.device == cb.device:
-                auto_impl = "coop_dpp" if torch.version.hip else "coop"
+                auto_impl = "coop_dpp_ug4" if torch.version.hip else "coop_ug4"
             else:
                 auto_impl = impl
             return viterbi_frac(x, w, cb, K, tailbite=tailbite, rbits_max=10, th=512, seam=seam, impl=auto_impl)

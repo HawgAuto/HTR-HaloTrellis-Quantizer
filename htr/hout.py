@@ -121,8 +121,8 @@ def capture_hout_dense(
         if nm not in mod_map:
             raise KeyError(f"Target module {nm!r} not found in model")
         mod = mod_map[nm]
-        if not isinstance(mod, torch.nn.Linear):
-            raise TypeError(f"Target module {nm!r} must be nn.Linear, got {type(mod).__name__}")
+        if not (isinstance(mod, torch.nn.Linear) or (isinstance(getattr(mod, "weight", None), torch.Tensor) and mod.weight.ndim == 2)):
+            raise TypeError(f"Target module {nm!r} must be linear-like (nn.Linear or 2D .weight), got {type(mod).__name__}")
         targets[nm] = mod
     if not targets:
         raise ValueError("target_names must be non-empty")
