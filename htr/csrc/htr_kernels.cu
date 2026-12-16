@@ -1171,3 +1171,434 @@ torch::Tensor gemv_epi(torch::Tensor qw, torch::Tensor xt, torch::Tensor xs, tor
   epi_dispatch<float>(K, M, blocks, st, q, x, p, cnt, xsp, tkp, sc, (float)cb, svp, b, y.data_ptr<float>(), mt, nt, ns, tps);
   return y;
 }
+
+
+// ================================================================ M=1 INT8-activation sudot4 GEMV (v_dot4_i32_iu8)
+// Zero wire format change (reads HTR-W1 rdna24 qweight directly).
+// Affine bytesum INT8 dot-product trick adapted from buun-llama-cpp / ExLlamaV3 (MIT) to HTR-W1's
+// v(s) = bytesum(s * GEN_A + GEN_B) - 510 generator:
+//   dot_u8_s8(h, splat(q)) = q * bytesum(h) in 1 v_dot4_i32_iu8 instruction per weight.
+// Uses per-128-group symmetric int8 scaling (RESIDUAL=0: A8) or 2-term residual int8 (RESIDUAL=1: A15, q2 = q/254).
+__device__ __forceinline__ int htr_sudot4(uint32_t h, uint32_t xsplat, int acc) {
+#if (defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)) && defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sudot4)
+  return __builtin_amdgcn_sudot4(false, (int)h, true, (int)xsplat, acc, false);
+#else
+  const int a = (int)(int8_t)(xsplat & 0xFFu);
+  return acc + a * (int)sad_bytesum(h, 0u);
+#endif
+#else
+  const int a = (int)(int8_t)(xsplat & 0xFFu);
+  return acc + a * (int)sad_bytesum(h, 0u);
+#endif
+}
+
+template <int MSK> __device__ __forceinline__ int shx_i(int iv) {
+  if constexpr (MSK < 16) {
+    return __builtin_amdgcn_update_dpp(0, iv, 0x160 | MSK, 0xF, 0xF, false);
+  } else {
+    return (int)__builtin_amdgcn_permlanex16((unsigned)iv, (unsigned)iv, 0x76543210u, 0xfedcba98u, false, false);
+  }
+}
+
+__device__ __forceinline__ int wave_sum_i(int a) {
+  a += shx_i<16>(a); a += shx_i<8>(a); a += shx_i<4>(a); a += shx_i<2>(a); a += shx_i<1>(a);
+  return a;
+}
+
+// Single-pass INT8-splat prologue: su . x -> H128 -> per-128-group symmetric int8 pre-splat (+ optional A15 residual)
+// Also precomputes exact per-row offset sum xoff[r] = sum_grp (sc * xsum1 + (RESIDUAL ? sc/254 * xsum2 : 0))
+// so the GEMV epilogue subtracts 510 * xoff[r] in O(1) without scanning groups.
+template <typename T, int RESIDUAL>
+__global__ __launch_bounds__(256) void k_prologue_i8_splat(
+    const T* __restrict__ x, const uint8_t* __restrict__ su,
+    uint32_t* __restrict__ xsplat, uint32_t* __restrict__ xsplat_res,
+    float* __restrict__ xscale, float* __restrict__ xoff, int n) {
+  __shared__ float red[8];
+  const int row = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const T* xr = x + (size_t)row * n;
+  const int ng = n >> 7;
+  constexpr float inv_sq = 1.0f / 11.313708498984761f;
+  float off_acc = 0.f;
+  for (int blk = w; blk < ng; blk += 8) {
+    const int base = blk * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int idx = base + e;
+      const float sg = ((su[idx >> 3] >> (idx & 7)) & 1) ? -1.f : 1.f;
+      v[e] = to_f(xr[idx]) * sg;
+    }
+    fwht128_wave(v, lane);
+    float amax = 0.f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      v[e] *= inv_sq;
+      amax = fmaxf(amax, fabsf(v[e]));
+    }
+    amax = wave_max(amax);
+    const float sc = amax * (1.0f / 127.0f);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
+    const float inv_sc = amax > 0.f ? (127.0f * __builtin_amdgcn_rcpf(amax)) : 0.f;
+#else
+    const float inv_sc = amax > 0.f ? (127.0f / amax) : 0.f;
+#endif
+    uint32_t sp1[4], sp2[4];
+    int s1 = 0, s2 = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      int q1 = __float2int_rn(v[e] * inv_sc);
+      if (q1 > 127) q1 = 127;
+      if (q1 < -127) q1 = -127;
+      s1 += q1;
+      sp1[e] = (uint32_t)(uint8_t)(int8_t)q1 * 0x01010101u;
+      if constexpr (RESIDUAL) {
+        const float rem = v[e] - (float)q1 * sc;
+        int q2 = __float2int_rn(rem * inv_sc * 254.0f);
+        if (q2 > 127) q2 = 127;
+        if (q2 < -127) q2 = -127;
+        s2 += q2;
+        sp2[e] = (uint32_t)(uint8_t)(int8_t)q2 * 0x01010101u;
+      }
+    }
+    uint4 p1 = make_uint4(sp1[0], sp1[1], sp1[2], sp1[3]);
+    *reinterpret_cast<uint4*>(xsplat + (size_t)row * n + base) = p1;
+    if constexpr (RESIDUAL) {
+      uint4 p2 = make_uint4(sp2[0], sp2[1], sp2[2], sp2[3]);
+      *reinterpret_cast<uint4*>(xsplat_res + (size_t)row * n + base) = p2;
+    }
+    s1 = wave_sum_i(s1);
+    if constexpr (RESIDUAL) s2 = wave_sum_i(s2);
+    if (lane == 0) {
+      xscale[(size_t)row * ng + blk] = sc;
+      off_acc += sc * (float)s1;
+      if constexpr (RESIDUAL) off_acc += (sc * (1.0f / 254.0f)) * (float)s2;
+    }
+  }
+  if (lane == 0) red[w] = off_acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) s += red[k];
+    xoff[row] = s;
+  }
+}
+
+// Low-VGPR tile accumulator: processes 4 columns at a time across both rows (U and U+16) so only 4 VGPRs
+// of activations are live simultaneously, keeping RDNA 3.5 VGPRs <= 64 (16 waves/SIMD).
+template <int K, int RESIDUAL>
+__device__ __forceinline__ void sudot4_accum_group_range(
+    const uint32_t* __restrict__ qw,
+    const uint32_t* __restrict__ xsplat,
+    const uint32_t* __restrict__ xsplat_res,
+    const float* __restrict__ xscale,
+    int i, int nt, int g, int q, int g0, int g1,
+    float& f0, float& f1) {
+  for (int grp = g0; grp < g1; ++grp) {
+    int a0 = 0, a1 = 0;
+    int ar0 = 0, ar1 = 0;
+#pragma nounroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const int j = grp * 8 + sub * 4 + g;
+      const uint32_t* tp = qw + ((size_t)i * nt + j) * (8 * K);
+      uint32_t V[K + 1];
+      V[0] = tp[(q * K + 8 * K - 1) % (8 * K)];
+#pragma unroll
+      for (int k = 0; k < K; ++k) V[k + 1] = tp[q * K + k];
+
+      const uint4* xp = reinterpret_cast<const uint4*>(xsplat + j * 16);
+      const uint4* xrp = RESIDUAL ? reinterpret_cast<const uint4*>(xsplat_res + j * 16) : nullptr;
+#define HTR_SU_C(C, XVAL, RVAL)                                               \
+      {                                                                       \
+        uint32_t h0 = ext16<16 + ((C) + 1) * K>(V) * GEN_A + GEN_B;           \
+        uint32_t h1 = ext16<16 + ((C) + 17) * K>(V) * GEN_A + GEN_B;          \
+        a0 = htr_sudot4(h0, XVAL, a0);                                        \
+        a1 = htr_sudot4(h1, XVAL, a1);                                        \
+        if constexpr (RESIDUAL) {                                             \
+          ar0 = htr_sudot4(h0, RVAL, ar0);                                    \
+          ar1 = htr_sudot4(h1, RVAL, ar1);                                    \
+        }                                                                     \
+      }
+#define HTR_SU_QUAD(QIDX)                                                     \
+      {                                                                       \
+        uint4 xs = xp[QIDX];                                                  \
+        uint4 xr = {0u, 0u, 0u, 0u};                                          \
+        if constexpr (RESIDUAL) xr = xrp[QIDX];                               \
+        HTR_SU_C((QIDX) * 4 + 0, xs.x, xr.x)                                  \
+        HTR_SU_C((QIDX) * 4 + 1, xs.y, xr.y)                                  \
+        HTR_SU_C((QIDX) * 4 + 2, xs.z, xr.z)                                  \
+        HTR_SU_C((QIDX) * 4 + 3, xs.w, xr.w)                                  \
+      }
+      HTR_SU_QUAD(0)
+      HTR_SU_QUAD(1)
+      HTR_SU_QUAD(2)
+      HTR_SU_QUAD(3)
+#undef HTR_SU_QUAD
+#undef HTR_SU_C
+    }
+    const float sc = xscale[grp];
+    f0 += sc * (float)a0;
+    f1 += sc * (float)a1;
+    if constexpr (RESIDUAL) {
+      const float sc2 = sc * (1.0f / 254.0f);
+      f0 += sc2 * (float)ar0;
+      f1 += sc2 * (float)ar1;
+    }
+  }
+}
+
+// Split-K M=1 sudot4 GEMV with fused epilogue (general nsplit, 2D grid dim3(mt/8, nsplit)).
+template <int K, int RESIDUAL, typename TO>
+__global__ __launch_bounds__(256) void k_gemv_sudot4_epi(
+    const uint32_t* __restrict__ qw,
+    const uint32_t* __restrict__ xsplat,
+    const uint32_t* __restrict__ xsplat_res,
+    const float* __restrict__ xscale,
+    const float* __restrict__ xoff,
+    float* __restrict__ part,
+    unsigned* __restrict__ counters,
+    const __half* __restrict__ scales,
+    float cb,
+    const uint8_t* __restrict__ sv,
+    const TO* __restrict__ bias,
+    TO* __restrict__ y,
+    int mt, int nt, int nsplit, int gps) {
+  const int lane = threadIdx.x & 31;
+  const int b = blockIdx.x;
+  const int w = threadIdx.x >> 5;
+  const int i = b * 8 + w;
+  const int sp = blockIdx.y;
+  const int g = lane >> 3, q = lane & 7;
+  const int ng = nt >> 3;
+  const int m = mt * 16;
+  const int g0 = sp * gps, g1 = min(ng, g0 + gps);
+  float f0 = 0.f, f1 = 0.f;
+
+  sudot4_accum_group_range<K, RESIDUAL>(qw, xsplat, xsplat_res, xscale, i, nt, g, q, g0, g1, f0, f1);
+
+  f0 += shx<8>(f0); f0 += shx<16>(f0);
+  f1 += shx<8>(f1); f1 += shx<16>(f1);
+  if (g == 0) {
+    float* pp = part + (size_t)sp * m + i * 16 + 2 * q;
+    pp[0] = f0;
+    pp[1] = f1;
+  }
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  unsigned old = 0;
+  if (lane == 0) old = atomicAdd(&counters[b], 1u);
+  old = __shfl(old, 0);
+  if (old != (unsigned)(8 * nsplit - 1)) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  const int base = b * 128 + lane * 4;
+  float v[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int k = 0; k < nsplit; ++k) {
+    const float* pp = part + (size_t)k * m + base;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) v[e] += __builtin_nontemporal_load(pp + e);
+  }
+  const float c = 510.0f * xoff[0];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) v[e] = (v[e] - c) * __half2float(scales[base + e]) * cb;
+  fwht128_wave(v, lane);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const int row = base + e;
+    float o = v[e] * (1.0f / 11.313708498984761f);
+    if ((sv[row >> 3] >> (row & 7)) & 1) o = -o;
+    if (bias != nullptr) o += to_f(bias[row]);
+    y[row] = from_f<TO>(o);
+  }
+  if (lane == 0) counters[b] = 0u;
+}
+
+// Split-K M=1 sudot4 GEMV with in-WG 8-wave LDS split reduction (mirrors k_gemv_epi8).
+// Requires nsplit % 8 == 0; grid = dim3(nsplit / 8, mt), block = 256 (8 waves share strip i, cover 8 splits).
+template <int K, int RESIDUAL, typename TO>
+__global__ __launch_bounds__(256) void k_gemv_sudot4_epi8(
+    const uint32_t* __restrict__ qw,
+    const uint32_t* __restrict__ xsplat,
+    const uint32_t* __restrict__ xsplat_res,
+    const float* __restrict__ xscale,
+    const float* __restrict__ xoff,
+    float* __restrict__ part,
+    unsigned* __restrict__ counters,
+    const __half* __restrict__ scales,
+    float cb,
+    const uint8_t* __restrict__ sv,
+    const TO* __restrict__ bias,
+    TO* __restrict__ y,
+    int mt, int nt, int nsplit, int gps) {
+  __shared__ float red[8][16];
+  __shared__ unsigned is_last;
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int sp8 = blockIdx.x;
+  const int i = blockIdx.y;
+  const int sp = sp8 * 8 + w;
+  const int g = lane >> 3, q = lane & 7;
+  const int ng = nt >> 3;
+  const int m = mt * 16, ns8 = nsplit >> 3;
+  const int g0 = sp * gps, g1 = min(ng, g0 + gps);
+  float f0 = 0.f, f1 = 0.f;
+
+  sudot4_accum_group_range<K, RESIDUAL>(qw, xsplat, xsplat_res, xscale, i, nt, g, q, g0, g1, f0, f1);
+
+  f0 += shx<8>(f0); f0 += shx<16>(f0);
+  f1 += shx<8>(f1); f1 += shx<16>(f1);
+  if (g == 0) {
+    red[w][2 * q] = f0;
+    red[w][2 * q + 1] = f1;
+  }
+  __syncthreads();
+  if (threadIdx.x < 16) {
+    const int c = threadIdx.x;
+    float s = 0.f;
+#pragma unroll
+    for (int ww = 0; ww < 8; ++ww) s += red[ww][c];
+    part[(size_t)sp8 * m + i * 16 + c] = s;
+  }
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  __syncthreads();
+  const int b = i >> 3;
+  if (threadIdx.x == 0) is_last = (atomicAdd(&counters[b], 1u) == (unsigned)(nsplit - 1));
+  __syncthreads();
+  if (!is_last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  if (w == 0) {
+    const int base = b * 128 + lane * 4;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < ns8; ++k) {
+      const float* pp = part + (size_t)k * m + base;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) v[e] += __builtin_nontemporal_load(pp + e);
+    }
+    const float c = 510.0f * xoff[0];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) v[e] = (v[e] - c) * __half2float(scales[base + e]) * cb;
+    fwht128_wave(v, lane);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int row = base + e;
+      float o = v[e] * (1.0f / 11.313708498984761f);
+      if ((sv[row >> 3] >> (row & 7)) & 1) o = -o;
+      if (bias != nullptr) o += to_f(bias[row]);
+      y[row] = from_f<TO>(o);
+    }
+  }
+  if (threadIdx.x == 0) counters[b] = 0u;
+}
+
+template <typename T, int RESIDUAL>
+static void launch_pro_i8(int M, cudaStream_t st, const T* x, const uint8_t* su,
+                          uint32_t* xs, uint32_t* xsr, float* xsc, float* xoff, int n) {
+  k_prologue_i8_splat<T, RESIDUAL><<<M, 256, 0, st>>>(x, su, xs, xsr, xsc, xoff, n);
+}
+
+std::vector<torch::Tensor> prologue_i8_splat(torch::Tensor x, torch::Tensor su, int64_t residual) {
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x.size(1) % 128 == 0);
+  TORCH_CHECK(su.scalar_type() == torch::kByte && su.numel() == x.size(1) / 8);
+  const int M = x.size(0), n = x.size(1), ng = n / 128;
+  auto xsplat = torch::empty({M, n}, x.options().dtype(torch::kInt32));
+  auto xsplat_res = residual ? torch::empty({M, n}, x.options().dtype(torch::kInt32))
+                             : torch::empty({0}, x.options().dtype(torch::kInt32));
+  auto xscale = torch::empty({M, ng}, x.options().dtype(torch::kFloat32));
+  auto xoff = torch::empty({M}, x.options().dtype(torch::kFloat32));
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  uint32_t* xsp = reinterpret_cast<uint32_t*>(xsplat.data_ptr<int32_t>());
+  uint32_t* xsr = residual ? reinterpret_cast<uint32_t*>(xsplat_res.data_ptr<int32_t>()) : nullptr;
+  float* scp = xscale.data_ptr<float>();
+  float* ofp = xoff.data_ptr<float>();
+  const uint8_t* sup = su.data_ptr<uint8_t>();
+  if (x.scalar_type() == torch::kBFloat16) {
+    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+    if (residual) { launch_pro_i8<__nv_bfloat16, 1>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+    else { launch_pro_i8<__nv_bfloat16, 0>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+  } else if (x.scalar_type() == torch::kHalf) {
+    const auto* xp = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+    if (residual) { launch_pro_i8<__half, 1>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+    else { launch_pro_i8<__half, 0>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+  } else if (x.scalar_type() == torch::kFloat32) {
+    const float* xp = x.data_ptr<float>();
+    if (residual) { launch_pro_i8<float, 1>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+    else { launch_pro_i8<float, 0>(M, st, xp, sup, xsp, xsr, scp, ofp, n); }
+  } else {
+    TORCH_CHECK(false, "prologue_i8_splat: x must be bf16/f16/f32");
+  }
+  return {xsplat, xsplat_res, xscale, xoff};
+}
+
+static thread_local bool SUDOT4_EPI8_MODE = false;
+
+template <int K, int RESIDUAL, typename TO>
+static void launch_sudot4_epi(dim3 grid, cudaStream_t st, const uint32_t* q, const uint32_t* xs, const uint32_t* xsr,
+                              const float* xsc, const float* xoff, float* p, unsigned* cnt, const __half* sc, float cb,
+                              const uint8_t* svp, const TO* b, TO* y, int mt, int nt, int ns, int gps) {
+  if (SUDOT4_EPI8_MODE) {
+    k_gemv_sudot4_epi8<K, RESIDUAL, TO><<<grid, 256, 0, st>>>(q, xs, xsr, xsc, xoff, p, cnt, sc, cb, svp, b, y, mt, nt, ns, gps);
+  } else {
+    k_gemv_sudot4_epi<K, RESIDUAL, TO><<<grid, 256, 0, st>>>(q, xs, xsr, xsc, xoff, p, cnt, sc, cb, svp, b, y, mt, nt, ns, gps);
+  }
+}
+
+template <typename TO>
+static void sudot4_epi_dispatch(int K, int residual, dim3 grid, cudaStream_t st, const uint32_t* q, const uint32_t* xs,
+                                const uint32_t* xsr, const float* xsc, const float* xoff, float* p, unsigned* cnt,
+                                const __half* sc, float cb, const uint8_t* svp, const TO* b, TO* y,
+                                int mt, int nt, int ns, int gps) {
+  if (residual) {
+    DISPATCH_K(K, launch_sudot4_epi<KK, 1, TO>(grid, st, q, xs, xsr, xsc, xoff, p, cnt, sc, cb, svp, b, y, mt, nt, ns, gps))
+  } else {
+    DISPATCH_K(K, launch_sudot4_epi<KK, 0, TO>(grid, st, q, xs, xsr, xsc, xoff, p, cnt, sc, cb, svp, b, y, mt, nt, ns, gps))
+  }
+}
+
+torch::Tensor gemv_sudot4_epi(torch::Tensor qw, torch::Tensor xsplat, torch::Tensor xsplat_res,
+                              torch::Tensor xscale, torch::Tensor xoff, torch::Tensor scales, double cb,
+                              torch::Tensor sv, c10::optional<torch::Tensor> bias, torch::Tensor counters,
+                              int64_t nsplit, int64_t out_dtype, int64_t residual) {
+  TORCH_CHECK(qw.dim() == 3 && qw.scalar_type() == torch::kInt32 && qw.is_contiguous());
+  TORCH_CHECK(xsplat.dim() == 2 && xsplat.scalar_type() == torch::kInt32 && xsplat.is_contiguous());
+  const int mt = qw.size(0), nt = qw.size(1), K = qw.size(2) / 8, M = xsplat.size(0);
+  TORCH_CHECK(M == 1 && xsplat.size(1) == nt * 16 && mt % 8 == 0 && nt % 8 == 0);
+  TORCH_CHECK(counters.numel() >= mt / 8 && counters.scalar_type() == torch::kInt32);
+  if (residual) {
+    TORCH_CHECK(xsplat_res.dim() == 2 && xsplat_res.size(0) == 1 && xsplat_res.size(1) == nt * 16 && xsplat_res.is_contiguous());
+  }
+  const int ng = nt / 8;
+  const int req_ns = std::max<int>(1, std::min<int>(ng, (int)nsplit));
+  const int gps = (ng + req_ns - 1) / req_ns;
+  int ns = (ng + gps - 1) / gps;
+  const bool use_epi8 = (ns >= 8);
+  if (use_epi8) ns = ((ns + 7) / 8) * 8;
+  SUDOT4_EPI8_MODE = use_epi8;
+  auto part = torch::empty({use_epi8 ? ns / 8 : ns, mt * 16}, xscale.options().dtype(torch::kFloat32));
+  dim3 grid = use_epi8 ? dim3(ns / 8, mt) : dim3(mt / 8, ns);
+  cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const uint32_t* q = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>());
+  const uint32_t* xs = reinterpret_cast<const uint32_t*>(xsplat.data_ptr<int32_t>());
+  const uint32_t* xsr = residual ? reinterpret_cast<const uint32_t*>(xsplat_res.data_ptr<int32_t>()) : nullptr;
+  const float* xsc = xscale.data_ptr<float>();
+  const float* xof = xoff.data_ptr<float>();
+  float* p = part.data_ptr<float>();
+  unsigned* cnt = reinterpret_cast<unsigned*>(counters.data_ptr<int32_t>());
+  const __half* sc = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
+  const uint8_t* svp = sv.data_ptr<uint8_t>();
+  if (out_dtype == 0) {
+    auto y = torch::empty({1, mt * 16}, xscale.options().dtype(torch::kBFloat16));
+    const __nv_bfloat16* b = bias.has_value() ? reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr<at::BFloat16>()) : nullptr;
+    sudot4_epi_dispatch<__nv_bfloat16>(K, (int)residual, grid, st, q, xs, xsr, xsc, xof, p, cnt, sc, (float)cb, svp, b,
+                                       reinterpret_cast<__nv_bfloat16*>(y.data_ptr<at::BFloat16>()), mt, nt, ns, gps);
+    return y;
+  } else if (out_dtype == 1) {
+    auto y = torch::empty({1, mt * 16}, xscale.options().dtype(torch::kHalf));
+    const __half* b = bias.has_value() ? reinterpret_cast<const __half*>(bias->data_ptr<at::Half>()) : nullptr;
+    sudot4_epi_dispatch<__half>(K, (int)residual, grid, st, q, xs, xsr, xsc, xof, p, cnt, sc, (float)cb, svp, b,
+                                reinterpret_cast<__half*>(y.data_ptr<at::Half>()), mt, nt, ns, gps);
+    return y;
+  }
+  auto y = torch::empty({1, mt * 16}, xscale.options().dtype(torch::kFloat32));
+  const float* b = bias.has_value() ? bias->data_ptr<float>() : nullptr;
+  sudot4_epi_dispatch<float>(K, (int)residual, grid, st, q, xs, xsr, xsc, xof, p, cnt, sc, (float)cb, svp, b,
+                             y.data_ptr<float>(), mt, nt, ns, gps);
+  return y;
+}

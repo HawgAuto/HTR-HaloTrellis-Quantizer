@@ -59,6 +59,20 @@ EPI8 = os.environ.get("HTR_EPI8", "1") == "1"
 # v4: 8 < M <= GEMV_LOOP_MAX uses the chunked decode GEMV (dev/bench_smallm.json: 3-6x faster than dequant_w+GEMM at M 9-32,
 # break-even ~M 96 on MiMo shapes). 0 disables.
 GEMV_LOOP_MAX = int(os.environ.get("HTR_GEMV_LOOP_MAX", "64"))
+# v7: M=1 INT8-activation sudot4 GEMV (v_dot4_i32_iu8, zero wire change).
+# HTR_SUDOT4=0 (default): existing fdot2 path unchanged.
+# HTR_SUDOT4=1: A8 sudot4 at M=1 (1.08-1.25x faster on gfx1151 cold DRAM at K2..K4).
+# HTR_SUDOT4=2 (or HTR_SUDOT4_RESIDUAL=1): A15 residual sudot4 at M=1 (cos=1.00000000).
+SUDOT4 = int(os.environ.get("HTR_SUDOT4", "0"))
+SUDOT4_RESIDUAL = os.environ.get("HTR_SUDOT4_RESIDUAL", "0") == "1"
+
+
+def nsplit_sudot4(mt, nt):
+    ng = max(1, nt // 8)
+    override = os.environ.get("HTR_SUDOT4_NSPLIT")
+    if override:
+        return max(1, min(ng, int(override)))
+    return min(32, ng)
 
 
 def _ns_eff(mt, nt, nsplit):
@@ -92,6 +106,12 @@ def _linear_impl(x2, qweight, scales, su, sv, bias):
             W = W.to(x2.dtype)
         return torch.nn.functional.linear(x2, W, bias)
     od = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}[x2.dtype]
+    if M == 1 and SUDOT4 > 0 and mt % 8 == 0 and nt % 8 == 0:
+        res_mode = 1 if (SUDOT4 >= 2 or SUDOT4_RESIDUAL) else 0
+        xsplat, xsplat_res, xscale, xoff = E.prologue_i8_splat(x2, su, res_mode)
+        ns = nsplit_sudot4(mt, nt)
+        return E.gemv_sudot4_epi(qweight, xsplat, xsplat_res, xscale, xoff, scales, CB, sv, bias,
+                                 counters(x2.device), ns, od, res_mode)
     xt, xs, tok = E.prologue(x2, su)
     if M <= GEMV_MAX_M and EPI:
         ns = nsplit_for(mt, nt, M)
@@ -120,3 +140,20 @@ def linear(x, qweight, scales, su, sv, bias=None):
     shp = x.shape
     y = htr_linear_op(x.reshape(-1, shp[-1]), qweight, scales, su, sv, bias)
     return y.reshape(*shp[:-1], qweight.shape[0] * 16)
+
+
+def linear_sudot4(x, qweight, scales, su, sv, bias=None, *, residual=False, nsplit=None):
+    """Direct M=1 HTR-W1 sudot4 (v_dot4_i32_iu8) linear: y = x @ W^T (+bias)."""
+    E = ext()
+    shp = x.shape
+    x2 = x.reshape(-1, shp[-1]).contiguous()
+    mt, nt = qweight.shape[0], qweight.shape[1]
+    if x2.shape[0] != 1:
+        return linear(x, qweight, scales, su, sv, bias)
+    od = {torch.bfloat16: 0, torch.float16: 1, torch.float32: 2}[x2.dtype]
+    res_mode = 1 if residual else 0
+    xsplat, xsplat_res, xscale, xoff = E.prologue_i8_splat(x2, su, res_mode)
+    ns = nsplit_sudot4(mt, nt) if nsplit is None else int(nsplit)
+    y = E.gemv_sudot4_epi(qweight, xsplat, xsplat_res, xscale, xoff, scales, CB, sv, bias,
+                          counters(x2.device), ns, od, res_mode)
+    return y.reshape(*shp[:-1], mt * 16)
