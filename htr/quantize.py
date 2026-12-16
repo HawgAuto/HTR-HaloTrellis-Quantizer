@@ -11,7 +11,7 @@ import argparse, hashlib, json, os, random, re, shutil, sys, time, glob
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from . import encode, wire
+from . import encode, hout, twosided, wire
 
 SKIP_PARTS = ("visual", "vision", "audio", "mtp", "lm_head", "embed")
 DEVICE = "cuda"
@@ -47,10 +47,10 @@ def resolve_policy(policy, cname, default_k):
     return default_k
 
 
-def quant_config(report, seam, scale_refit=False):
-    """quantization_config for a packed checkpoint. The defaults write exactly the earlier config; an opt-in seam or
-    scale refit is recorded as provenance under "encoder" (the wire and every decoder are unchanged, so loaders
-    ignore it)."""
+def quant_config(report, seam, scale_refit=False, twosided=False):
+    """quantization_config for a packed checkpoint. The defaults write exactly the earlier config; an opt-in seam,
+    scale refit, or two-sided Kronecker-Fisher encoder is recorded as provenance under "encoder" (the wire and every
+    decoder are unchanged, so loaders ignore it)."""
     qc = {"quant_method": "htr", "wire": "HTR-W1", "generator": "rdna24", "L": 16, "tile": 16,
           "rht_block": 128, "modules": {k: {"K": v["K"]} for k, v in report.items()}}
     enc = {}
@@ -58,6 +58,8 @@ def quant_config(report, seam, scale_refit=False):
         enc["seam"] = seam
     if scale_refit:
         enc["scale_refit"] = True
+    if twosided:
+        enc["twosided"] = True
     if enc:
         qc["encoder"] = enc
     return qc
@@ -81,9 +83,10 @@ def refit_group(jobs, res, damp=REFIT_DAMP):
     return outs, [rel_proxy(jb["W"], o["What"], jb["H"]) for jb, o in zip(jobs, outs)]
 
 
-def cache_matches(cached, names, K, seam):
-    """A --cache group file is reusable only for the same names, K and seam (files without a seam predate it: 'htr')."""
-    return cached["names"] == names and cached["K"] == K and cached.get("seam", "htr") == seam
+def cache_matches(cached, names, K, seam, twosided=False):
+    """A --cache group file is reusable only for the same names, K, seam and twosided flag."""
+    return (cached["names"] == names and cached["K"] == K
+            and cached.get("seam", "htr") == seam and cached.get("twosided", False) == twosided)
 
 
 def check_cache_seed(cached, names, shapes, group_seed):
@@ -241,6 +244,12 @@ def main():
     ap.add_argument("--order", default="up", choices=["up", "down"], help="group order for this worker")
     ap.add_argument("--worker-only", action="store_true", help="encode unclaimed groups into --cache and exit (no checkpoint write)")
     ap.add_argument("--offload", action="store_true", help="keep the model on CPU; move one group's weights/Hessians to the GPU at a time")
+    ap.add_argument("--twosided", action="store_true",
+                    help="opt-in two-sided Kronecker-Fisher (H_in + H_out) wavefront BlockLDLQ encoder (htr.twosided)")
+    ap.add_argument("--hout", default=None,
+                    help="optional H_out cache file (.pt) for --twosided (load if exists, else capture and save)")
+    ap.add_argument("--hout-samples", type=int, default=1,
+                    help="sampled-label Fisher draws per batch when capturing H_out for --twosided")
     args = ap.parse_args()
     if args.viterbi == "v1" and args.seam != "htr":
         ap.error("--viterbi v1 requires --seam htr; use auto or ref for the QTIP seam")
@@ -294,6 +303,37 @@ def main():
             torch.save({**{k: v.cpu() for k, v in H.items()}, "__meta__": meta}, args.hessians)
     missing = [k for k in mods if k not in H]
     assert not missing, missing[:5]
+    H_out = None
+    if args.twosided:
+        if args.hout and os.path.exists(args.hout):
+            H_out = torch.load(args.hout, map_location="cpu", weights_only=False)
+            H_out.pop("__meta__", None)
+        else:
+            assert not args.offload, "H_out capture needs the model on the GPU (drop --offload or pass --hout)"
+            txt_lines = [l for l in open(args.calib, encoding="utf-8").read().splitlines() if l.strip()]
+            g_cal = torch.Generator().manual_seed(args.calib_seed)
+            perm = torch.randperm(len(txt_lines), generator=g_cal).tolist()
+            seqs = []
+            for pi in perm:
+                ids = tok.encode(txt_lines[pi], add_special_tokens=False)
+                if len(ids) >= args.seqlen:
+                    seqs.append(ids[:args.seqlen])
+                    if len(seqs) >= args.ncal:
+                        break
+            if not seqs:
+                all_ids = tok.encode("\n".join(txt_lines), add_special_tokens=False)
+                for off in range(0, max(1, len(all_ids) - args.seqlen), args.seqlen):
+                    if len(all_ids[off:off + args.seqlen]) == args.seqlen:
+                        seqs.append(all_ids[off:off + args.seqlen])
+                    if len(seqs) >= args.ncal:
+                        break
+            cal_ids = torch.tensor(seqs, dtype=torch.long)
+            _, H_out = hout.capture_hout_dense(
+                model, cal_ids, list(mods.keys()), num_samples=args.hout_samples,
+                batch_size=1, device=dev, seed=args.calib_seed, log=log
+            )
+            if args.hout:
+                torch.save({**H_out, "__meta__": dict(ncal=len(seqs), seqlen=args.seqlen, samples=args.hout_samples)}, args.hout)
     # input groups: same parent module and the same input tensor object
     groups = {}
     for name in mods:
@@ -321,7 +361,7 @@ def main():
         cached = None
         if cpath and os.path.exists(cpath):
             cached = torch.load(cpath, map_location="cpu", weights_only=False)
-            if not cache_matches(cached, names, K, args.seam):
+            if not cache_matches(cached, names, K, args.seam, getattr(args, "twosided", False)):
                 raise ValueError(f"cache group {gi} has different names, K or seam; "
                                  "use a matching cache (legacy caches require --seam htr)")
         elif cpath:
@@ -334,7 +374,7 @@ def main():
                 while not os.path.exists(cpath):          # assembler: wait for the claiming worker
                     time.sleep(30)
                 cached = torch.load(cpath, map_location="cpu", weights_only=False)
-                if not cache_matches(cached, names, K, args.seam):
+                if not cache_matches(cached, names, K, args.seam, getattr(args, "twosided", False)):
                     raise ValueError(f"cache group {gi} has different names, K or seam; "
                                      "use a matching cache (legacy caches require --seam htr)")
         if cached is not None:
@@ -348,14 +388,21 @@ def main():
                 warned_legacy_inputs = True
             res, rels = cached["res"], cached["rel"]
         else:
-            jobs = [dict(W=mods[nm].weight.data.to(dev).float(), H=H[nm]) for nm in names]
-            identity = group_input_identity(names, mods, H) if cpath else None
-            res = encode.encode_group(jobs, K, seed=group_seed, shared_su=True, seam=args.seam)
+            if getattr(args, "twosided", False):
+                jobs = [dict(W=mods[nm].weight.data.to(dev).float(), H=H[nm],
+                             H_out=H_out[nm].to(dev) if (H_out is not None and nm in H_out) else None) for nm in names]
+                identity = group_input_identity(names, mods, H) if cpath else None
+                res = twosided.encode_twosided_group(jobs, K, seed=group_seed, shared_su=True, seam=args.seam)
+            else:
+                jobs = [dict(W=mods[nm].weight.data.to(dev).float(), H=H[nm]) for nm in names]
+                identity = group_input_identity(names, mods, H) if cpath else None
+                res = encode.encode_group(jobs, K, seed=group_seed, shared_su=True, seam=args.seam)
             rels = [rel_proxy(jb["W"], r["What"], jb["H"]) for jb, r in zip(jobs, res)]
             del jobs
             if cpath:
                 keep = [{k: r[k].contiguous().cpu() for k in ("qweight", "scales", "su", "sv")} | {"What": r["What"].bfloat16().cpu()} for r in res]
-                torch.save(dict(names=names, K=K, seam=args.seam, group_seed=group_seed, input_identity=identity, res=keep, rel=rels, host=host, seconds=time.time() - t), cpath + ".tmp")
+                c_extra = dict(twosided=True) if getattr(args, "twosided", False) else {}
+                torch.save(dict(names=names, K=K, seam=args.seam, group_seed=group_seed, input_identity=identity, res=keep, rel=rels, host=host, seconds=time.time() - t, **c_extra), cpath + ".tmp")
                 os.replace(cpath + ".tmp", cpath)
                 if args.worker_only:
                     log(f"group {gi+1}/{len(glist)} K{K} {names} {time.time()-t:.0f}s -> cache")
@@ -425,7 +472,7 @@ def _write(src, out, files, replaced, new_t, report, escapes, meta, args, quanti
     json.dump({"metadata": {"total_size": total}, "weight_map": wmap}, open(os.path.join(out, "model.safetensors.index.json"), "w"), indent=1)
     cfg = json.load(open(os.path.join(src, "config.json")))
     if quantized:
-        cfg["quantization_config"] = quant_config(report, args.seam, getattr(args, "scale_refit", False))
+        cfg["quantization_config"] = quant_config(report, args.seam, getattr(args, "scale_refit", False), getattr(args, "twosided", False))
     json.dump(cfg, open(os.path.join(out, "config.json"), "w"), indent=2)
     nq = sum(v["shape"][0] * v["shape"][1] for v in report.values())
     bits = sum(v["shape"][0] * v["shape"][1] * v["K"] + 16 * v["shape"][0] + (v["shape"][0] + v["shape"][1]) for v in report.values())

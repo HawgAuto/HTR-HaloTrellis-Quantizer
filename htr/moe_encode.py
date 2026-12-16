@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from . import encode, vit_v2, wire
+from . import encode, hout, twosided, vit_v2, wire
 from . import moe_io as M
 
 FORMAT = "HTR-W1-P2-PACKED-1"
@@ -326,6 +326,8 @@ def main():
     ap.add_argument("--x-cpu", action="store_true", help="keep the layer dump X on CPU, gather per expert")
     ap.add_argument("--max-chunks", type=int, default=0, help="stop cleanly after this many new chunks; 0 means all")
     ap.add_argument("--margin-gb", type=float, default=20.0, help="free space kept on the output filesystem")
+    ap.add_argument("--hout-down", default=None,
+                    help="opt-in .pt dict mapping layer id -> dense residual H_out for two-sided routed down_proj")
     a = ap.parse_args()
     if a.scale_refit and a.bits not in (2, 3, 4, 5):
         ap.error("--scale-refit supports K2..K5 only")
@@ -333,7 +335,7 @@ def main():
         ap.error("--shrink-n0 must be positive")
     if a.softp_batch <= 0:
         ap.error("--softp-batch must be positive")
-    non_legacy = a.scale_refit or a.seam != "htr" or a.hessian_mode != "hard" or a.shared_expert_su
+    non_legacy = a.scale_refit or a.seam != "htr" or a.hessian_mode != "hard" or a.shared_expert_su or bool(a.hout_down)
     pf = os.path.join(a.out, "PLAN.json")
     def _check_plan_recipe(plan_obj):
         prev_refit = plan_obj.get("scale_refit", False)
@@ -348,6 +350,8 @@ def main():
         prev_shared_su = plan_obj.get("shared_expert_su", False)
         if type(prev_shared_su) is not bool or prev_shared_su != a.shared_expert_su:
             raise ValueError("shared-expert-su PLAN mismatch; use a separate output tree")
+        if bool(plan_obj.get("hout_down", False)) != bool(a.hout_down):
+            raise ValueError("hout-down PLAN mismatch; use a separate output tree")
     if os.path.exists(pf):
         with open(pf) as f:
             _check_plan_recipe(json.load(f))
@@ -357,6 +361,7 @@ def main():
     seam_kw: dict[str, Any] = dict(seam=a.seam) if a.seam != "htr" else {}
     assert a.max_chunks >= 0 and 2 <= a.bits <= 8 and 512 % a.chunk == 0
     done_chunks = 0
+    hout_down_map = hout.share_dense_hout_for_moe_down(torch.load(a.hout_down, map_location="cpu", weights_only=False)) if a.hout_down else None
     dev = "cuda"; os.makedirs(a.out, exist_ok=True)
     gpu = torch.cuda.get_device_name(0); me = f"{os.uname().nodename}:{os.getpid()}:{gpu}"
     margin = int(a.margin_gb * 2**30); per_chunk = chunk_bytes_estimate(a.bits, a.chunk)
@@ -373,6 +378,8 @@ def main():
             plan_extra["shrink_n0"] = a.shrink_n0
     if a.shared_expert_su:
         plan_extra["shared_expert_su"] = True
+    if a.hout_down:
+        plan_extra["hout_down"] = True
     write_plan_if_absent(pf, dict({k: getattr(a, k) for k in keys}, layers=a.layers, format=FORMAT, **plan_extra))
     with open(pf) as f:
         plan = json.load(f)
@@ -442,7 +449,15 @@ def main():
                 meta.append(dict(e=e, n=n, Hin=Hin, Hdn=Hdn, G=G, U=U, D=D))
             su_kw: dict[str, Any] = dict(su_seed=a.seed + 7919 * L) if a.shared_expert_su else {}
             r_gu = encode.encode_group(jobs_gu, a.bits, seed=a.seed + 7919 * L + 104729 * e0, shared_su=True, damp=a.damp, **refit_kw, **seam_kw, **su_kw)
-            r_dn = encode.encode_group(jobs_dn, a.bits, seed=a.seed + 7919 * L + 104729 * e0 + 1, shared_su=True, damp=a.damp, **refit_kw, **seam_kw)
+            if hout_down_map is not None and (L in hout_down_map or str(L) in hout_down_map):
+                ho_l = hout_down_map[L if L in hout_down_map else str(L)].to(dev)
+                jobs_dn_2s = [dict(jb, H_out=ho_l) for jb in jobs_dn]
+                r_dn = twosided.encode_twosided_group(
+                    jobs_dn_2s, a.bits, seed=a.seed + 7919 * L + 104729 * e0 + 1,
+                    shared_su=True, damp_in=a.damp, damp_out=a.damp, **refit_kw, **seam_kw
+                )
+            else:
+                r_dn = encode.encode_group(jobs_dn, a.bits, seed=a.seed + 7919 * L + 104729 * e0 + 1, shared_su=True, damp=a.damp, **refit_kw, **seam_kw)
             keep, rows_out, verify_s = [], [], 0.0
             for i, m in enumerate(meta):
                 rg, ru, rd = r_gu[2 * i], r_gu[2 * i + 1], r_dn[i]
