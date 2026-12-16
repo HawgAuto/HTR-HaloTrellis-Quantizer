@@ -146,6 +146,7 @@ def encode_dsv41_layer(
     seam: str = "qtip",
     intra_block_curv: bool = True,
     damp: float = 0.01,
+    delete_layer_hessians: bool = False,
 ):
     """Encode ONE full DeepSeek-V4.1-Flash-1214 backbone layer into dense/, shared_experts/, routed_moe/, unquantized/."""
     dense_path = os.path.join(out_dir, "dense", f"layer_{layer_id:02d}.safetensors")
@@ -291,6 +292,12 @@ def encode_dsv41_layer(
         unq_tensors[key] = rd.get_raw(key).contiguous()
     save_file(unq_tensors, unq_path)
 
+    if delete_layer_hessians and hessians_dir:
+        for fp in glob.glob(os.path.join(hessians_dir, "hessians_moe", f"layer_{layer_id:02d}_rank*.safetensors")):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
     dt = time.perf_counter() - t0
     print(f"[Layer {layer_id:02d}] DONE in {dt/60:.2f} min ({n_exp} experts, {len(unq_tensors)} aux passthrough)", flush=True)
 
@@ -614,6 +621,7 @@ def main():
     ap.add_argument("--no-draft", action="store_true", help="Skip DSpark-5 MTP draft encoding during --encode-head")
     ap.add_argument("--max-experts", type=int, default=None, help="Optional cap on routed experts per layer (Layer-0 test)")
     ap.add_argument("--no-resume", action="store_true", help="Re-encode even if layer files already exist")
+    ap.add_argument("--delete-layer-hessians", action="store_true", help="Delete hessians_moe/layer_L_rank*.safetensors after layer is encoded")
     ap.add_argument("--finalize-manifest", action="store_true", help="Emit final manifest.json + copy dense Hessians")
     args = ap.parse_args()
 
@@ -655,6 +663,7 @@ def main():
             encode_dsv41_layer(
                 rd, L, k4_plan[L], args.hessians_dir or None, args.out,
                 device=args.device, resume=not args.no_resume, max_experts=args.max_experts,
+                delete_layer_hessians=args.delete_layer_hessians,
             )
 
         if args.encode_head:

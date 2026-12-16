@@ -145,7 +145,8 @@ class _LayerPass1State:
 
     def __init__(self, layer_id: int, local_experts: int, n_local_groups: int,
                  hidden: int, q_lora: int, inter: int, o_in: int, o_group_dim: int,
-                 has_engram: bool, engram_in: int, capture_moe: bool, own_dense: bool, own_wo_b: bool):
+                 has_engram: bool, engram_in: int, capture_moe: bool, own_dense: bool, own_wo_b: bool,
+                 moe_dev="cpu"):
         self.layer_id = layer_id
         self.capture_moe = capture_moe
         self.own_dense = own_dense
@@ -165,8 +166,8 @@ class _LayerPass1State:
         self.tok_count = torch.zeros(local_experts, dtype=torch.int64)
         self.sum_w2 = torch.zeros(local_experts, dtype=torch.float64)
         if capture_moe:
-            self.H_w13 = torch.zeros((local_experts, hidden, hidden), dtype=torch.float32, device="cpu")
-            self.H_w2 = torch.zeros((local_experts, inter, inter), dtype=torch.float32, device="cpu")
+            self.H_w13 = torch.zeros((local_experts, hidden, hidden), dtype=torch.float32, device=moe_dev)
+            self.H_w2 = torch.zeros((local_experts, inter, inter), dtype=torch.float32, device=moe_dev)
         else:
             self.H_w13 = None
             self.H_w2 = None
@@ -239,6 +240,7 @@ def main():
     ap.add_argument("--calib-pack", default="", help="Path to dsv41_maca_8m.npz (or dsv41_maca_selfgen_8m.npz)")
     ap.add_argument("--out-dir", required=True, help="Output directory for Hessians + routing stats + alloc_plan.json")
     ap.add_argument("--capture-layers", default="0:40", help="Layer range L0:L1 for routed MoE H_in (default 0:40)")
+    ap.add_argument("--moe-hess-device", choices=["auto", "cuda", "cpu"], default="auto", help="Where to hold active layer-chunk MoE Hessians during Pass 1 (cuda avoids PCIe bottleneck on H200/B300!)")
     ap.add_argument("--batch-size-2k", type=int, default=4)
     ap.add_argument("--batch-size-4k", type=int, default=2)
     ap.add_argument("--batch-size-8k", type=int, default=1)
@@ -315,6 +317,16 @@ def main():
         total_tok_count = torch.zeros((n_layers, n_local_exp), dtype=torch.int64)
         total_sum_w2 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64)
 
+        n_cap = max(0, l1 - l0)
+        bytes_per_layer = n_local_exp * (margs.dim * margs.dim + margs.moe_inter_dim * margs.moe_inter_dim) * 4
+        need_bytes = n_cap * bytes_per_layer
+        free_vram = torch.cuda.mem_get_info(dev)[0] if dev.type == "cuda" else 0
+        if args.moe_hess_device == "cuda" or (args.moe_hess_device == "auto" and free_vram > need_bytes * 1.25 + 16 * (1024 ** 3)):
+            moe_dev = dev
+        else:
+            moe_dev = torch.device("cpu")
+        if rank == 0:
+            print(f"[Pass 1] MoE Hessian device={moe_dev} (need={need_bytes/1e9:.1f} GB/rank, free_vram={free_vram/1e9:.1f} GB/rank)", flush=True)
         for bname, arr, bsz in buckets:
             if rank == 0:
                 print(f"\n[Pass 1] Bucket {bname}: shape={arr.shape}, bsz={bsz}", flush=True)
@@ -330,6 +342,7 @@ def main():
                     margs.o_groups * margs.o_lora_rank, margs.o_group_dim,
                     has_eng, eng_in, capture_moe=(l0 <= L < l1),
                     own_dense=own_dense, own_wo_b=own_wo_b,
+                    moe_dev=moe_dev,
                 )
             head_acc = _DenseAccum(margs.dim) if (rank == 0 and l0 == 0) else None
 
@@ -419,9 +432,12 @@ def main():
                             act = wi.float() * (F.silu(gate_v) * up_v)
                             if s.capture_moe:
                                 xw = xi.float() * wi.float()
-                                s.H_w13[li].add_((xw.T @ xw).cpu())
-                                # NO double-weighting on w2: act already includes wi!
-                                s.H_w2[li].add_((act.T @ act).cpu())
+                                if s.H_w13.device == xw.device:
+                                    s.H_w13[li].addmm_(xw.T, xw)
+                                    s.H_w2[li].addmm_(act.T, act)
+                                else:
+                                    s.H_w13[li].add_((xw.T @ xw).cpu())
+                                    s.H_w2[li].add_((act.T @ act).cpu())
                             y[idx] += expert.w2(act.to(dtype))
                         if world_size > 1:
                             dist.all_reduce(y)
@@ -467,8 +483,10 @@ def main():
                         bucket_wo_a[L].setdefault(g_global, {})[bname] = acc.mean()
                 if st.capture_moe:
                     denom = st.sum_w2.clamp(min=1e-12).float()[:, None, None]
-                    bucket_moe_w13[L][bname] = (st.H_w13 / denom).clone()
-                    bucket_moe_w2[L][bname] = (st.H_w2 / denom).clone()
+                    bucket_moe_w13[L][bname] = (st.H_w13.cpu() / denom).clone()
+                    bucket_moe_w2[L][bname] = (st.H_w2.cpu() / denom).clone()
+                    st.H_w13 = None
+                    st.H_w2 = None
             if head_acc is not None:
                 bucket_head[bname] = head_acc.mean()
             del states
