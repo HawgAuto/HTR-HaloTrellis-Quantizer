@@ -167,7 +167,7 @@ def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, 
     outs = []
     for p in P:
         mt = p["S"].shape[0]
-        qw = wire.pack_states(p["S"].reshape(-1, 256), K).reshape(mt, nb, 8 * K)
+        qw = wire.pack_states(p["S"].reshape(-1, 256), K).reshape(mt, nb, wire.words_per_tile(K))
         W = wire.blk_had_cols_T(p["Q"].T.contiguous()).T
         W = wire.blk_had_cols_T(W.contiguous())
         What = (W * p["sv"][:, None] * p["su"][None, :]).contiguous()

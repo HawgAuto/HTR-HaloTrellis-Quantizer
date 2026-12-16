@@ -1,10 +1,70 @@
-"""HTR-W1 wire: bit packing, sign packing, reference decoder (see ../WIRE.md)."""
+"""HTR-W1 / HTR-W1.1 wire: bit packing (integer + fractional K), MoE variable-K pools, sign packing, reference decoder."""
 import math
 import torch
 
 L = 16
 S = 1 << L
 GEN_A, GEN_B = 0xDF6ADF, 0x34983
+
+# HTR-W1.1 periodic 4-step bit-shift schedules keyed by k4 = round(4 * K_avg).
+# Integer rates K in 2..8 produce bit-identical streams to HTR-W1 v1.
+K4_SCHED = {
+    4:  (1, 1, 1, 1),  # K1.00 ->  8 u32 words/tile ( 32 B)
+    5:  (1, 1, 1, 2),  # K1.25 -> 10 u32 words/tile ( 40 B)
+    6:  (1, 2, 1, 2),  # K1.50 -> 12 u32 words/tile ( 48 B)
+    7:  (1, 2, 2, 2),  # K1.75 -> 14 u32 words/tile ( 56 B)
+    8:  (2, 2, 2, 2),  # K2.00 -> 16 u32 words/tile ( 64 B) [W1 K2]
+    10: (2, 3, 2, 3),  # K2.50 -> 20 u32 words/tile ( 80 B)
+    12: (3, 3, 3, 3),  # K3.00 -> 24 u32 words/tile ( 96 B) [W1 K3]
+    14: (3, 4, 3, 4),  # K3.50 -> 28 u32 words/tile (112 B)
+    16: (4, 4, 4, 4),  # K4.00 -> 32 u32 words/tile (128 B) [W1 K4]
+    20: (5, 5, 5, 5),  # K5.00 -> 40 u32 words/tile (160 B) [W1 K5]
+    24: (6, 6, 6, 6),  # K6.00 -> 48 u32 words/tile (192 B) [W1 K6]
+    28: (7, 7, 7, 7),  # K7.00 -> 56 u32 words/tile (224 B) [W1 K7]
+    32: (8, 8, 8, 8),  # K8.00 -> 64 u32 words/tile (256 B) [W1 K8]
+}
+
+CODEC_HTR_W11 = 0
+CODEC_SO4_K3 = 1
+CODEC_SO4_K5 = 2
+CODEC_SO4_K2 = 3
+CODEC_SO8_K1 = 4
+
+FLAG_SHARED_LAYER_SU = 1 << 0
+
+
+def resolve_k4(K):
+    """Map integer or fractional K (e.g. 1, 1.25, 1.5, 2, 2.5, 3, 4, 5) to canonical k4 = round(4 * K)."""
+    if isinstance(K, bool):
+        raise ValueError(f"invalid K={K!r}")
+    if isinstance(K, int):
+        k4 = 4 * K
+    elif isinstance(K, float):
+        rk4 = round(4.0 * K)
+        if abs(4.0 * K - rk4) > 1e-6:
+            raise ValueError(f"unsupported fractional K={K!r}")
+        k4 = int(rk4)
+    else:
+        raise ValueError(f"unsupported K type: {K!r}")
+    if k4 not in K4_SCHED:
+        raise ValueError(f"unsupported rate K={K!r} (k4={k4}); valid k4={sorted(K4_SCHED)}")
+    return k4
+
+
+def is_fractional_k4(k4):
+    """True for non-integer rates (k4 % 4 != 0) or K1.00 (k4 == 4)."""
+    return (k4 % 4 != 0) or (k4 == 4)
+
+
+def words_per_tile(K):
+    """Number of int32 words per 16x16 (256-weight) tile for rate K."""
+    return 2 * resolve_k4(K)
+
+
+def step_schedule(K, T=256):
+    """Per-step shift widths k_t for t = 0..T-1."""
+    sched = K4_SCHED[resolve_k4(K)]
+    return tuple(sched[t & 3] for t in range(T))
 
 
 def gen_values(states):
@@ -30,37 +90,71 @@ def cbscale():
     return float(1.0 / v.pow(2).mean().sqrt())
 
 
-def pack_states(states, K):
-    """states int64 [B, 256] (tail-biting trellis path) -> int32 words [B, 8K]."""
+def pack_states_k4(states, k4):
+    """states int64 [B, 256] (tail-biting trellis path) -> int32 words [B, 2*k4]."""
     B, T = states.shape
-    assert T == 256 and 2 <= K <= 8
-    b = (states & ((1 << K) - 1)).long()                                     # [B,256] new K bits per step
-    sh = torch.arange(K - 1, -1, -1, device=states.device)
-    bits = ((b[:, :, None] >> sh) & 1).reshape(B, 256 * K)                  # MSB-first stream
-    w = bits.view(B, 8 * K, 32)
+    if k4 not in K4_SCHED:
+        raise ValueError(f"unsupported k4={k4}")
+    assert T == 256
+    sched = K4_SCHED[k4]
+    if sched[0] == sched[1] == sched[2] == sched[3]:
+        K = sched[0]
+        b = (states & ((1 << K) - 1)).long()                                # [B,256] new K bits per step
+        sh = torch.arange(K - 1, -1, -1, device=states.device)
+        bits = ((b[:, :, None] >> sh) & 1).reshape(B, 256 * K)              # MSB-first stream
+    else:
+        # Pack each 4-step group (total k4 <= 16 bits) into one int64, then emit MSB-first bits.
+        s4 = states.long().reshape(B, 64, 4)
+        k0, k1, k2, k3 = sched
+        b0 = s4[:, :, 0] & ((1 << k0) - 1)
+        b1 = s4[:, :, 1] & ((1 << k1) - 1)
+        b2 = s4[:, :, 2] & ((1 << k2) - 1)
+        b3 = s4[:, :, 3] & ((1 << k3) - 1)
+        g = (((((b0 << k1) | b1) << k2) | b2) << k3) | b3                   # [B, 64] k4-bit groups
+        gsh = torch.arange(k4 - 1, -1, -1, device=states.device)
+        bits = ((g[:, :, None] >> gsh) & 1).reshape(B, 64 * k4)
+    w = bits.view(B, 2 * k4, 32)
     wsh = torch.arange(31, -1, -1, device=states.device)
-    words = (w << wsh).sum(-1)                                               # uint32 value in int64
+    words = (w << wsh).sum(-1)                                              # uint32 value in int64
     return torch.where(words >= 2 ** 31, words - 2 ** 32, words).to(torch.int32)
 
 
+def pack_states(states, K):
+    """states int64 [B, 256] (tail-biting trellis path) -> int32 words [B, 2*k4] (= [B, 8*K] for integer K)."""
+    return pack_states_k4(states, resolve_k4(K))
+
+
 def stream_bits(words):
-    """int32 [B, 8K] -> bits int64 [B, 256K]."""
+    """int32 [B, W] -> bits int64 [B, W*32]."""
     B, W = words.shape
     u = words.long() & 0xFFFFFFFF
     wsh = torch.arange(31, -1, -1, device=words.device)
     return ((u[:, :, None] >> wsh) & 1).reshape(B, W * 32)
 
 
-def unpack_states(words, K):
-    """Reference state extraction from the circular stream: s_t = 16 bits ending at bit (t+1)K-1."""
-    B = words.shape[0]
+def unpack_states_k4(words, k4):
+    """Reference state extraction from circular HTR-W1.1 stream: s_t = 16 bits ending at cumulative bit end_t - 1."""
+    if k4 not in K4_SCHED:
+        raise ValueError(f"unsupported k4={k4}")
+    assert words.shape[1] == 2 * k4, f"expected {2 * k4} words for k4={k4}, got {words.shape[1]}"
     bits = stream_bits(words)
-    NB = 256 * K
-    t = torch.arange(256, device=words.device)
-    pos = ((t[:, None] + 1) * K - 16 + torch.arange(16, device=words.device)[None, :]) % NB   # [256,16]
-    sel = bits[:, pos]                                                          # [B,256,16]
+    NB = 64 * k4
+    sched = K4_SCHED[k4]
+    end_bits = []
+    acc = 0
+    for t in range(256):
+        acc += sched[t & 3]
+        end_bits.append(acc)
+    end_t = torch.tensor(end_bits, dtype=torch.int64, device=words.device)
+    pos = (end_t[:, None] - 16 + torch.arange(16, device=words.device)[None, :]) % NB  # [256, 16]
+    sel = bits[:, pos]                                                                 # [B, 256, 16]
     wts = (1 << torch.arange(15, -1, -1, device=words.device))
     return (sel * wts).sum(-1)
+
+
+def unpack_states(words, K):
+    """Reference state extraction for integer or fractional K."""
+    return unpack_states_k4(words, resolve_k4(K))
 
 
 def pack_signs(s):
@@ -93,10 +187,11 @@ def blk_had_cols_T(W, bs=128):
 
 
 def dequant_Q(qweight, scales):
-    """Rotated-domain Q [m, n] float32 (reference)."""
+    """Rotated-domain Q [m, n] float32 (reference; supports integer & fractional HTR-W1.1)."""
     mt, nt, W = qweight.shape
-    K = W // 8
-    st = unpack_states(qweight.reshape(-1, W), K)                       # [mt*nt, 256]
+    assert W % 2 == 0 and (W // 2) in K4_SCHED, f"invalid qweight tile width W={W}"
+    k4 = W // 2
+    st = unpack_states_k4(qweight.reshape(-1, W), k4)                       # [mt*nt, 256]
     cb = codebook_f32(qweight.device)
     R = cb[st].reshape(mt, nt, 16, 16).permute(0, 2, 1, 3).reshape(mt * 16, nt * 16)
     return R * scales.float()[:, None]
@@ -111,3 +206,59 @@ def dequant(qweight, scales, su8, sv8):
     W = blk_had_cols_T(Q.T.contiguous()).T
     W = blk_had_cols_T(W.contiguous())
     return (W * sv[:, None] * su[None, :]).contiguous()
+
+
+def pack_moe_pool(qweights, k4_list=None, codec_ids=None, flags_list=None):
+    """Pack E per-expert qweights (variable k4) into one 16B-aligned int32 pool + uint64 meta [E, 2].
+
+    meta[e, 0] = uint64 word_offset (multiple of 4 -> 16-byte aligned)
+    meta[e, 1] = k4 | (codec_id << 8) | (flags << 16)
+    """
+    E = len(qweights)
+    assert E > 0
+    dev = qweights[0].device
+    chunks = []
+    meta = torch.zeros((E, 2), dtype=torch.int64, device="cpu")
+    offset = 0
+    for e, qw in enumerate(qweights):
+        assert qw.dtype == torch.int32 and qw.ndim == 3
+        W = qw.shape[2]
+        k4 = W // 2 if k4_list is None else int(k4_list[e])
+        assert W == 2 * k4 and k4 in K4_SCHED
+        codec = CODEC_HTR_W11 if codec_ids is None else int(codec_ids[e])
+        flags = 0 if flags_list is None else int(flags_list[e])
+        flat = qw.contiguous().view(-1)
+        nwords = flat.numel()
+        pad = (-nwords) & 3  # 16-byte alignment (4 int32 words)
+        meta[e, 0] = offset
+        meta[e, 1] = k4 | (codec << 8) | (flags << 16)
+        chunks.append(flat)
+        if pad:
+            chunks.append(torch.zeros(pad, dtype=torch.int32, device=dev))
+        offset += nwords + pad
+    pool = torch.cat(chunks, dim=0).contiguous()
+    return pool, meta.to(dev)
+
+
+def parse_moe_meta(meta_row):
+    """Decode one row of meta [2] -> (word_offset, k4, codec_id, flags)."""
+    off = int(meta_row[0].item())
+    packed = int(meta_row[1].item())
+    return off, packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFFFFFFFF
+
+
+def slice_moe_expert_qweight(qweight_pool, meta, expert_id, mt, nt):
+    """Return [mt, nt, 2*k4] int32 view of expert `expert_id` from a packed MoE pool."""
+    off, k4, codec, _ = parse_moe_meta(meta[expert_id])
+    assert codec == CODEC_HTR_W11, f"expert {expert_id} uses codec {codec}, expected HTR_W11"
+    W = 2 * k4
+    nwords = mt * nt * W
+    return qweight_pool[off : off + nwords].view(mt, nt, W)
+
+
+def dequant_moe_expert(qweight_pool, meta, scales, su8, sv8, expert_id, m, n):
+    """Reference dequantization of one expert from a variable-K HTR-W1.1-MoE pool."""
+    _, _, _, flags = parse_moe_meta(meta[expert_id])
+    qw = slice_moe_expert_qweight(qweight_pool, meta, expert_id, m // 16, n // 16)
+    su_e = su8 if (flags & FLAG_SHARED_LAYER_SU) or su8.ndim == 1 else su8[expert_id]
+    return dequant(qw, scales[expert_id], su_e, sv8[expert_id])

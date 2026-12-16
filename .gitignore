@@ -14,3 +14,4 @@ dist/
 *.log
 htr/csrc/build*/
 htr/csrc/vit*/
+htr/csrc/w11_hip*/

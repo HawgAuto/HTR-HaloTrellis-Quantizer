@@ -194,7 +194,7 @@ def blend_hessians(H_hard, H_soft, n, n0=1024.0):
 
 def packed_bytes_per_expert(K):
     """Exact HTR-W1 payload: qweight int32 [m/16, n/16, 8K] + FP16 row scales [m] + packed signs su [n/8], sv [m/8]."""
-    return sum((m // 16) * (n // 16) * 8 * K * 4 + 2 * m + n // 8 + m // 8 for m, n in SHAPES.values())
+    return sum((m // 16) * (n // 16) * wire.words_per_tile(K) * 4 + 2 * m + n // 8 + m // 8 for m, n in SHAPES.values())
 
 
 def chunk_bytes_estimate(K, chunk):

@@ -400,12 +400,287 @@ std::vector<torch::Tensor> run_coop(torch::Tensor x, torch::Tensor w, torch::Ten
 }
 #endif
 """
+
+_SRC += r"""
+// ---------------------------------------------------------------------------------------------------------------
+// HTR-W1.1 Fractional-K Grouped & Wave-Cooperative Viterbi (L=16, periodic 4-step schedule k_sched[t & 3]).
+// Strictly appended after pinned bd0b92c + coop kernels to preserve byte-prefix contract.
+
+__host__ __device__ __forceinline__ int sched_k(uint32_t sp, int t) {
+  return (int)((sp >> ((t & 3) * 4)) & 0xFu);
+}
+
+__global__ void k_backtrack_qtip_j0_frac(const uint8_t* __restrict__ bp, const int64_t* __restrict__ bp_off,
+                                         const int64_t* __restrict__ s_end, int64_t* __restrict__ j0,
+                                         int B, int T, uint32_t sp_roll, int k0_orig) {
+  int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  const int h = T / 2;
+  int64_t s = s_end[b];
+  for (int t = T - 1; t > h; --t) {
+    const int kt = sched_k(sp_roll, t);
+    const int64_t Sj = NS >> kt;
+    const int64_t low = s >> kt;
+    const int64_t top = (int64_t)bp[bp_off[t] + (int64_t)b * Sj + low];
+    s = top * Sj + low;
+  }
+  j0[b] = s >> k0_orig;
+}
+
+__global__ void k_backtrack_full_frac(const uint8_t* __restrict__ bp, const int64_t* __restrict__ bp_off,
+                                      const int64_t* __restrict__ s_end, int64_t* __restrict__ states,
+                                      int B, int T, uint32_t sp) {
+  int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  int64_t s = s_end[b];
+  states[(int64_t)b * T + (T - 1)] = s;
+  for (int t = T - 1; t > 0; --t) {
+    const int kt = sched_k(sp, t);
+    const int64_t Sj = NS >> kt;
+    const int64_t low = s >> kt;
+    const int64_t top = (int64_t)bp[bp_off[t] + (int64_t)b * Sj + low];
+    s = top * Sj + low;
+    states[(int64_t)b * T + (t - 1)] = s;
+  }
+}
+
+__global__ void k_group_frac(const float* __restrict__ cin, float* __restrict__ cout,
+                             uint8_t* __restrict__ bp, const int64_t* __restrict__ bp_off,
+                             const float* __restrict__ x, const float* __restrict__ w,
+                             const float* __restrict__ cb,
+                             int B, int T, int t0, int r, int R, uint32_t sp) {
+  extern __shared__ float sm[];
+  const int NR = 1 << R, G = 1 << (LBITS - R);
+  const int bpt = G / UG;
+  const int b = blockIdx.x / bpt;
+  const int u0 = (blockIdx.x % bpt) * UG;
+  float* A = sm;
+  float* Bf = sm + UG * NR;
+  const float* ci = cin + (int64_t)b * NS;
+  for (int e = threadIdx.x; e < UG * NR; e += blockDim.x) {
+    int a = e / UG, uu = e % UG;
+    A[uu * NR + a] = ci[(a << (LBITS - R)) | (u0 + uu)];
+  }
+  __syncthreads();
+  int jk = 0;
+  for (int j = 1; j <= r; ++j) {
+    const int t = t0 + j;
+    const int kt = sched_k(sp, t);
+    const int nb = 1 << kt;
+    const int Sj = NS >> kt;
+    jk += kt;
+    const float xt = x[(int64_t)b * T + t], wt = w[(int64_t)b * T + t];
+    const int64_t off_t = bp_off[t];
+    uint8_t* bpt_ = (off_t >= 0) ? (bp + off_t + (int64_t)b * Sj) : nullptr;
+    const int lo_mask = (1 << jk) - 1;
+    const int hi_sh = LBITS - (R - jk);
+    for (int e = threadIdx.x; e < UG * NR; e += blockDim.x) {
+      const int lo = e & lo_mask, uu = (e >> jk) & (UG - 1), hi = e >> (jk + 3);
+      const int idx = (hi << jk) | lo;
+      const float* Au = A + uu * NR;
+      const int base = idx >> kt;
+      float m = Au[base]; int arg = 0;
+      for (int top = 1; top < nb; ++top) {
+        float v = Au[base | (top << (R - kt))];
+        if (v < m) { m = v; arg = top; }
+      }
+      const int sj = ((idx >> jk) << hi_sh) | ((u0 + uu) << jk) | lo;
+      const float d = xt - cb[sj];
+      Bf[uu * NR + idx] = m + wt * d * d;
+      if ((idx & (nb - 1)) == 0 && bpt_ != nullptr) bpt_[sj >> kt] = (uint8_t)arg;
+    }
+    __syncthreads();
+    float* tmp = A; A = Bf; Bf = tmp;
+  }
+  float* co = cout + (int64_t)b * NS;
+  for (int e = threadIdx.x; e < UG * NR; e += blockDim.x) {
+    int uu = e >> R, idx = e & (NR - 1);
+    co[((u0 + uu) << R) | idx] = A[uu * NR + idx];
+  }
+}
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
+template <int LOG2G, int DPP>
+__global__ void k_group_frac_coop(const float* __restrict__ cin, float* __restrict__ cout,
+                                  uint8_t* __restrict__ bp, const int64_t* __restrict__ bp_off,
+                                  const float* __restrict__ x, const float* __restrict__ w,
+                                  const float* __restrict__ cb,
+                                  int B, int T, int t0, int r, int R, uint32_t sp) {
+  extern __shared__ float sm[];
+  constexpr int UGC = 1 << LOG2G;
+  const int NR = 1 << R, G = 1 << (LBITS - R);
+  const int bpt = G / UGC;
+  const int b = blockIdx.x / bpt;
+  const int u0 = (blockIdx.x % bpt) * UGC;
+  float* A = sm;
+  float* Bf = sm + UGC * NR;
+  const float* ci = cin + (int64_t)b * NS;
+  for (int e = threadIdx.x; e < UGC * NR; e += blockDim.x) {
+    int a = e >> LOG2G, uu = e & (UGC - 1);
+    A[(uu << R) + a] = ci[(a << (LBITS - R)) | (u0 + uu)];
+  }
+  __syncthreads();
+  int jk = 0;
+  for (int j = 1; j <= r; ++j) {
+    const int t = t0 + j;
+    const int kt = sched_k(sp, t);
+    const int nb = 1 << kt;
+    const int Sj = NS >> kt;
+    jk += kt;
+    const float xt = x[(int64_t)b * T + t], wt = w[(int64_t)b * T + t];
+    const int64_t off_t = bp_off[t];
+    uint8_t* bpt_ = (off_t >= 0) ? (bp + off_t + (int64_t)b * Sj) : nullptr;
+    const int lo_mask = (1 << jk) - 1;
+    const int hi_sh = LBITS - (R - jk);
+    for (int e = threadIdx.x; e < UGC * NR; e += blockDim.x) {
+      const int lo = e & lo_mask, uu = (e >> jk) & (UGC - 1), hi = e >> (jk + LOG2G);
+      const int idx = (hi << jk) | lo;
+      const float* Au = A + (uu << R);
+      const int base = idx >> kt;
+      const int c = idx & (nb - 1);
+      float m = Au[base | (c << (R - kt))]; int arg = c;
+      if (nb > 1) coop_step<1, DPP>(m, arg);
+      if (nb > 2) coop_step<2, DPP>(m, arg);
+      if (nb > 4) coop_step<4, DPP>(m, arg);
+      if (nb > 8) coop_step<8, DPP>(m, arg);
+      if (nb > 16) coop_step<16, DPP>(m, arg);
+      const int sj = ((idx >> jk) << hi_sh) | ((u0 + uu) << jk) | lo;
+      const float d = xt - cb[sj];
+      Bf[(uu << R) + idx] = m + wt * d * d;
+      if ((idx & (nb - 1)) == 0 && bpt_ != nullptr) bpt_[sj >> kt] = (uint8_t)arg;
+    }
+    __syncthreads();
+    float* tmp = A; A = Bf; Bf = tmp;
+  }
+  float* co = cout + (int64_t)b * NS;
+  for (int e = threadIdx.x; e < UGC * NR; e += blockDim.x) {
+    int uu = e >> R, idx = e & (NR - 1);
+    co[((u0 + uu) << R) | idx] = A[(uu << R) + idx];
+  }
+}
+#endif
+
+std::vector<torch::Tensor> run_frac(torch::Tensor x, torch::Tensor w, torch::Tensor cb, torch::Tensor j0,
+                                    int64_t sp_i64, bool use_j0, int64_t rbits_max, int64_t th2,
+                                    int64_t variant, int64_t bplo) {
+  const uint32_t sp = (uint32_t)sp_i64;
+  int B = x.size(0), T = x.size(1);
+  int k0 = sched_k(sp, 0);
+  TORCH_CHECK(k0 >= 1 && k0 <= 8, "frac Viterbi: invalid k0");
+  auto opt = x.options();
+  auto c0 = torch::empty({B, NS}, opt);
+  auto c1 = torch::empty({B, NS}, opt);
+  int64_t bp_lo = std::max<int64_t>(0, bplo);
+  std::vector<int64_t> h_off(T, -1);
+  int64_t total_bp = 0;
+  for (int t = 1; t < T; ++t) {
+    if (t - 1 >= bp_lo) {
+      int kt = sched_k(sp, t);
+      TORCH_CHECK(kt >= 1 && kt <= 8, "frac Viterbi: invalid kt");
+      h_off[t] = total_bp;
+      total_bp += (int64_t)B * (NS >> kt);
+    }
+  }
+  auto bp = torch::empty({std::max<int64_t>(1, total_bp)}, opt.dtype(torch::kUInt8));
+  auto bp_off = torch::tensor(h_off, opt.dtype(torch::kInt64));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  int th = 256;
+  int64_t n0 = (int64_t)B * NS;
+  k_init<<<(n0 + th - 1) / th, th, 0, stream>>>(x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(),
+       use_j0 ? j0.data_ptr<int64_t>() : nullptr, c0.data_ptr<float>(), B, T, k0);
+
+  const bool want_coop = (variant >= 0 && variant <= 3 && (th2 % 32 == 0));
+  const int log2g = (want_coop && (variant & 2)) ? 2 : 3;
+  const int ugc = 1 << log2g;
+  const int max_rbits = std::min<int>((int)rbits_max, (log2g == 2) ? 11 : 10);
+
+  cudaFuncSetAttribute((const void*)k_group_frac, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
+  if (want_coop) {
+    if (log2g == 3) {
+      cudaFuncSetAttribute((const void*)k_group_frac_coop<3, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+      cudaFuncSetAttribute((const void*)k_group_frac_coop<3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    } else {
+      cudaFuncSetAttribute((const void*)k_group_frac_coop<2, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+      cudaFuncSetAttribute((const void*)k_group_frac_coop<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+    }
+  }
+#endif
+
+  int t0 = 0;
+  while (t0 < T - 1) {
+    int r = 0, R = 0;
+    while (t0 + r < T - 1) {
+      int kt = sched_k(sp, t0 + r + 1);
+      if (r > 0 && R + kt > max_rbits) break;
+      R += kt;
+      ++r;
+    }
+    const bool use_coop_chunk = want_coop && (((ugc << R) % 32) == 0) && (R <= 16 - log2g)
+                                && (2 * (size_t)ugc * (1u << R) * sizeof(float) <= 65536);
+    if (use_coop_chunk) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
+      size_t smem = 2 * (size_t)ugc * (1u << R) * sizeof(float);
+      int G = 1 << (LBITS - R);
+      int nblk = B * (G / ugc);
+#if defined(__HIP_PLATFORM_AMD__)
+      switch (variant) {
+        case 0: k_group_frac_coop<3, 0><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp); break;
+        case 1: k_group_frac_coop<3, 1><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp); break;
+        case 2: k_group_frac_coop<2, 0><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp); break;
+        default: k_group_frac_coop<2, 1><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp); break;
+      }
+#else
+      if (log2g == 3) k_group_frac_coop<3, 0><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp);
+      else k_group_frac_coop<2, 0><<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp);
+#endif
+#endif
+    } else {
+      size_t smem = 2 * (size_t)UG * (1u << R) * sizeof(float);
+      int G = 1 << (LBITS - R);
+      int nblk = B * (G / UG);
+      k_group_frac<<<nblk, th2, smem, stream>>>(c0.data_ptr<float>(), c1.data_ptr<float>(), bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), x.data_ptr<float>(), w.data_ptr<float>(), cb.data_ptr<float>(), B, T, t0, r, R, sp);
+    }
+    std::swap(c0, c1);
+    t0 += r;
+  }
+  return {c0, bp, bp_off};
+}
+
+torch::Tensor backtrack_qtip_j0_frac(torch::Tensor bp, torch::Tensor bp_off, torch::Tensor s_end,
+                                     int64_t T, int64_t sp_roll_i64, int64_t k0_orig) {
+  int B = s_end.size(0);
+  auto j0 = torch::empty({B}, s_end.options());
+  int th = 64;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  k_backtrack_qtip_j0_frac<<<(B + th - 1) / th, th, 0, stream>>>(
+      bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), s_end.data_ptr<int64_t>(), j0.data_ptr<int64_t>(),
+      B, (int)T, (uint32_t)sp_roll_i64, (int)k0_orig);
+  return j0;
+}
+
+torch::Tensor backtrack_full_frac(torch::Tensor bp, torch::Tensor bp_off, torch::Tensor s_end,
+                                  int64_t T, int64_t sp_i64) {
+  int B = s_end.size(0);
+  auto states = torch::empty({B, T}, s_end.options());
+  int th = 64;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  k_backtrack_full_frac<<<(B + th - 1) / th, th, 0, stream>>>(
+      bp.data_ptr<uint8_t>(), bp_off.data_ptr<int64_t>(), s_end.data_ptr<int64_t>(), states.data_ptr<int64_t>(),
+      B, (int)T, (uint32_t)sp_i64);
+  return states;
+}
+"""
+
 _CPP = "std::vector<torch::Tensor> run(torch::Tensor x, torch::Tensor w, torch::Tensor cb, torch::Tensor j0, int64_t K, bool use_j0, int64_t rmax, int64_t th2);"
 _CPP += ("\nstd::vector<torch::Tensor> run_coop(torch::Tensor x, torch::Tensor w, torch::Tensor cb, torch::Tensor j0, "
          "int64_t K, bool use_j0, int64_t rmax, int64_t th2, int64_t variant, int64_t bplo);"
          "\nvoid mask_tailbite_inplace(torch::Tensor cost, torch::Tensor j0, int64_t K);"
          "\ntorch::Tensor backtrack_qtip_j0(torch::Tensor bp, torch::Tensor s_end, int64_t T, int64_t K, int64_t bplo);"
          "\ntorch::Tensor backtrack_full(torch::Tensor bp, torch::Tensor s_end, int64_t T, int64_t K, int64_t bplo);")
+_CPP += ("\nstd::vector<torch::Tensor> run_frac(torch::Tensor x, torch::Tensor w, torch::Tensor cb, torch::Tensor j0, int64_t sp_i64, bool use_j0, int64_t rbits_max, int64_t th2, int64_t variant, int64_t bplo);"
+         "\ntorch::Tensor backtrack_qtip_j0_frac(torch::Tensor bp, torch::Tensor bp_off, torch::Tensor s_end, int64_t T, int64_t sp_roll_i64, int64_t k0_orig);"
+         "\ntorch::Tensor backtrack_full_frac(torch::Tensor bp, torch::Tensor bp_off, torch::Tensor s_end, int64_t T, int64_t sp_i64);")
 RMAX = {1: 10, 2: 5, 3: 3, 4: 2, 5: 2, 6: 1, 8: 1}
 _mod = None
 
@@ -429,7 +704,7 @@ def _get():
         bd = os.path.join(os.environ.get("HTR_BUILD_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc"), "vit3_" + arch_tag + "_" + tag)
         os.makedirs(bd, exist_ok=True)
         _mod = load_inline("htr_viterbi_ext3", cpp_sources=_CPP, cuda_sources=_SRC,
-                           functions=["run", "run_coop", "mask_tailbite_inplace", "backtrack_qtip_j0", "backtrack_full"],
+                           functions=["run", "run_coop", "mask_tailbite_inplace", "backtrack_qtip_j0", "backtrack_full", "run_frac", "backtrack_qtip_j0_frac", "backtrack_full_frac"],
                            build_directory=bd, extra_cuda_cflags=cflags, verbose=False)
     return _mod
 
@@ -466,7 +741,83 @@ def coop_admissible(x, w, cb, K, th):
     return bool((torch.isfinite(x).all() & torch.isfinite(cb).all() & (torch.isfinite(w) & (w > 0)).all()).item())
 
 
+from . import wire as _wire
+
+
+def _pack_sched(sched):
+    k0, k1, k2, k3 = sched
+    return int(k0 | (k1 << 4) | (k2 << 8) | (k3 << 12))
+
+
+def _is_frac_rate(K):
+    if isinstance(K, int) and not isinstance(K, bool) and K in (2, 3, 4, 5, 6, 8):
+        return False
+    k4 = _wire.resolve_k4(K)
+    return _wire.is_fractional_k4(k4) or (k4 // 4 not in (2, 3, 4, 5, 6, 8))
+
+
+def viterbi_frac(x, w, cb, K, tailbite=True, rbits_max=10, th=None, seam="htr", impl=None):
+    """Fractional-K / K1.00 HTR-W1.1 grouped + wave-cooperative GPU Viterbi (L=16)."""
+    if seam not in ("htr", "qtip"):
+        raise ValueError(f"unknown seam {seam!r}")
+    if seam != "htr" and not tailbite:
+        raise ValueError("seam applies to tail-biting encodes only")
+    impl = impl or IMPL
+    if impl != "group" and impl not in COOP_VARIANT:
+        raise ValueError(f"unknown Viterbi impl {impl!r}")
+    k4 = _wire.resolve_k4(K)
+    sched = _wire.K4_SCHED[k4]
+    k0 = sched[0]
+    sp = _pack_sched(sched)
+    Sj0 = (1 << 16) >> k0
+    th = th or 512
+    x = x.float().contiguous(); w = w.float().contiguous(); cb = cb.float().contiguous()
+    B, T = x.shape
+    dev = x.device
+    m = _get()
+    admissible = (
+        impl != "group"
+        and (torch.version.hip or (x.is_cuda and torch.cuda.is_available()))
+        and th % 32 == 0
+        and max(sched) <= 5
+        and bool((torch.isfinite(x).all() & torch.isfinite(cb).all() & (torch.isfinite(w) & (w > 0)).all()).item())
+    )
+    variant = COOP_VARIANT[impl] if admissible else -1
+    dummy = torch.zeros(1, dtype=torch.int64, device=dev)
+
+    if seam == "qtip":
+        h = T // 2
+        sched_roll = tuple(sched[(t - h) & 3] for t in range(4))
+        sp_roll = _pack_sched(sched_roll)
+        cost, bps, bp_off = m.run_frac(
+            torch.roll(x, h, 1).contiguous(), torch.roll(w, h, 1).contiguous(), cb,
+            dummy, sp_roll, False, int(rbits_max), int(th), int(variant), int(h),
+        )
+        s = cost.argmin(dim=1)
+        j0 = m.backtrack_qtip_j0_frac(bps, bp_off, s, T, sp_roll, k0)
+    else:
+        cost, bps, bp_off = m.run_frac(
+            x, w, cb, dummy, sp, False, int(rbits_max), int(th), int(variant), int(T if tailbite else 0),
+        )
+
+    if tailbite:
+        if seam == "htr":
+            j0 = (cost.argmin(dim=1) & (Sj0 - 1)).contiguous()
+        del cost, bps, bp_off
+        cost, bps, bp_off = m.run_frac(
+            x, w, cb, j0, sp, True, int(rbits_max), int(th), int(variant), 0,
+        )
+        m.mask_tailbite_inplace(cost, j0, k0)
+    s = cost.argmin(dim=1)
+    return m.backtrack_full_frac(bps, bp_off, s, T, sp)
+
+
 def viterbi(x, w, cb, K, tailbite=True, rmax=None, th=None, seam="htr", impl=None, *, _fallback_geometry=None):
+    if _is_frac_rate(K):
+        rbits = 10 if rmax is None else int(rmax)
+        return viterbi_frac(x, w, cb, K, tailbite=tailbite, rbits_max=rbits, th=th, seam=seam, impl=impl)
+    if isinstance(K, float):
+        K = int(round(K))
     if seam not in ("htr", "qtip"):
         raise ValueError(f"unknown seam {seam!r}")
     if seam != "htr" and not tailbite:
@@ -514,6 +865,14 @@ def viterbi(x, w, cb, K, tailbite=True, rmax=None, th=None, seam="htr", impl=Non
 
 def viterbi_auto(x, w, cb, K, tailbite=True, seam="htr", impl=None):
     with torch.no_grad():
+        if _is_frac_rate(K):
+            if impl is None and not _EXPLICIT_IMPL and IMPL == "group" and x.is_cuda and w.device == x.device == cb.device:
+                auto_impl = "coop_dpp" if torch.version.hip else "coop"
+            else:
+                auto_impl = impl
+            return viterbi_frac(x, w, cb, K, tailbite=tailbite, rbits_max=10, th=512, seam=seam, impl=auto_impl)
+        if isinstance(K, float):
+            K = int(round(K))
         if torch.version.hip:
             r, th = {2: (4, 256), 3: (3, 512), 4: (2, 512), 5: (2, 512), 6: (1, 512), 8: (1, 512)}[K]
             if (K in _AUTO_ROUTES and impl is None and not _EXPLICIT_IMPL and IMPL == "group"

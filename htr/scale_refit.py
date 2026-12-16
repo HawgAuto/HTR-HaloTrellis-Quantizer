@@ -132,8 +132,8 @@ def refit_packed(target, hessian, packed, *, damp=0.01, row_batch=128):
     qw, scale, su8, sv8 = (packed[k] for k in required)
     if qw.dtype != torch.int32 or qw.ndim != 3 or tuple(qw.shape[:2]) != (m//16, n//16):
         raise ValueError('invalid W1 qweight geometry or dtype')
-    if qw.shape[2] not in (16, 24, 32, 40):
-        raise ValueError('refit supports the K2--K5 W1 widths only')
+    if qw.shape[2] not in (8, 10, 12, 14, 16, 20, 24, 28, 32, 40):
+        raise ValueError('refit supports the K1.00--K5.00 W1/W1.1 widths only')
     if scale.dtype != torch.float16 or scale.shape != (m,) or not bool(torch.isfinite(scale).all()) or bool((scale < 0).any()):
         raise ValueError('invalid W1 FP16 scales')
     if su8.dtype != torch.uint8 or sv8.dtype != torch.uint8 or su8.shape != (n//8,) or sv8.shape != (m//8,):
