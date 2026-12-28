@@ -94,7 +94,7 @@ def apply_gptaq_shift(W, H_hat, cross_delta, beta=0.5, damp=0.01):
 @torch.no_grad()
 def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, log=None,
                  *, scale_refit=False, refit_row_batch=128, seam="htr", intra_block_curv=False,
-                 su_seed=None):
+                 su_seed=None, generator="rdna24"):
     """Encode jobs sharing n; optional fixed-path FP16 scale refit is default-off.
 
     seam: tail-biting seam rule for every trellis block, 'htr' (default, unchanged) or opt-in 'qtip'
@@ -109,7 +109,7 @@ def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, 
     n = jobs[0]["W"].shape[1]
     assert n % 128 == 0
     nb = n // 16
-    cb = wire.codebook_f32(jobs[0]["W"].device)
+    cb = wire.codebook_f32(jobs[0]["W"].device, generator=generator)
     P = []
     for ji, jb in enumerate(jobs):
         W = jb["W"].float()
@@ -180,5 +180,5 @@ def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, 
         p = None
         for i, jb in enumerate(jobs):
             outs[i] = refit_packed(jb['W'], jb['H'], outs[i], damp=damp,
-                                   row_batch=refit_row_batch)
+                                   row_batch=refit_row_batch, generator=generator)
     return outs

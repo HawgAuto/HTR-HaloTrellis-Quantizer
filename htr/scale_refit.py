@@ -89,7 +89,7 @@ def refit_row_scales(target, code_values, hessian, scales, *, row_batch=128):
 
 
 @torch.no_grad()
-def refit_packed(target, hessian, packed, *, damp=0.01, row_batch=128):
+def refit_packed(target, hessian, packed, *, damp=0.01, row_batch=128, generator="rdna24"):
     """Refit an existing K2--K5 W1 matrix, preserving all codes/signs and bytes.
 
     target/H are in the original basis. Uses the encoder's input/output
@@ -152,7 +152,7 @@ def refit_packed(target, hessian, packed, *, damp=0.01, row_batch=128):
     tile_batch = max(1, row_batch // 16)
     for lo in range(0, m//16, tile_batch):
         hi = min(lo + tile_batch, m//16)
-        codes[16*lo:16*hi] = wire.dequant_Q(qw_dev[lo:hi], torch.ones(16*(hi-lo), dtype=torch.float16, device=device))
+        codes[16*lo:16*hi] = wire.dequant_Q(qw_dev[lo:hi], torch.ones(16*(hi-lo), dtype=torch.float16, device=device), generator=generator)
     fit = refit_row_scales(wt, codes, ht, scale_dev, row_batch=row_batch)
     q = codes * fit['scales'].float()[:, None]
     w = wire.blk_had_cols_T(q.T.contiguous()).T

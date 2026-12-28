@@ -8,8 +8,11 @@
 
 #define GEN_A 0xDF6ADFu
 #define GEN_B 0x34983u
-// Unit-RMS codebook scale for rdna24: 1 / sqrt(mean_{s in 0..65535} v(s)^2)
+#define GEN_U_A 0xEA4397u
+#define GEN_U_B 0x6AFD260Bu
+// Unit-RMS codebook scales: 1 / sqrt(mean_{s in 0..65535} v(s)^2)
 static constexpr float HTR_CBSCALE = 0.006762548223080488f;
+static constexpr float HTR_CBSCALE_U = 0.00676723840321331f;
 
 typedef _Float16 h2v __attribute__((ext_vector_type(2)));
 
@@ -57,19 +60,31 @@ __device__ __forceinline__ uint32_t ext16(const uint32_t* V) {
 }
 
 // Centered pair decode: v(s0), v(s1) in [-510, 510] as exact FP16x2 via v_sad_u8 + v_sad_hi_u8 + v_pk_add_f16(-1534h)
+// USE_U=false: rdna24 (s*0xDF6ADF + 0x34983); USE_U=true: rdna24u (s*0xEA4397 + 0x6AFD260B; h += h<<20 via 1x v_lshl_add_u32)
+template <bool USE_U = false>
 __device__ __forceinline__ h2v rdna24_pair_centered(uint32_t s0, uint32_t s1) {
-  const uint32_t h0 = s0 * GEN_A + GEN_B;
-  const uint32_t h1 = s1 * GEN_A + GEN_B;
-  // Low f16: 0x6400 + bytesum(h0) = 1534.0h + v(s0)
-  // High f16: v_sad_hi_u8(h1, 0, 0x64000000 | lo) = (1534.0h + v(s1)) << 16 | lo
+  uint32_t h0, h1;
+  if constexpr (USE_U) {
+    h0 = s0 * GEN_U_A + GEN_U_B; asm("v_lshl_add_u32 %0, %1, 20, %1" : "=v"(h0) : "v"(h0));
+    h1 = s1 * GEN_U_A + GEN_U_B; asm("v_lshl_add_u32 %0, %1, 20, %1" : "=v"(h1) : "v"(h1));
+  } else {
+    h0 = s0 * GEN_A + GEN_B;
+    h1 = s1 * GEN_A + GEN_B;
+  }
   uint32_t lo = __builtin_amdgcn_sad_u8(h0, 0u, 0x6400u);
   uint32_t pk = __builtin_amdgcn_sad_hi_u8(h1, 0u, lo | 0x64000000u);
   const h2v bias = {(_Float16)(-1534.0f), (_Float16)(-1534.0f)};
   return __builtin_bit_cast(h2v, pk) + bias;
 }
 
+template <bool USE_U = false>
 __device__ __forceinline__ int16_t rdna24_raw_i16(uint32_t s) {
-  const uint32_t h = s * GEN_A + GEN_B;
+  uint32_t h;
+  if constexpr (USE_U) {
+    h = s * GEN_U_A + GEN_U_B; asm("v_lshl_add_u32 %0, %1, 20, %1" : "=v"(h) : "v"(h));
+  } else {
+    h = s * GEN_A + GEN_B;
+  }
   const uint32_t sum = __builtin_amdgcn_sad_u8(h, 0u, 0u);
   return (int16_t)((int)sum - 510);
 }
@@ -135,7 +150,7 @@ __device__ __forceinline__ void load_pair_window(const uint32_t* __restrict__ tp
 }
 
 // ---------------------------------------------------------------- Raw integer decode oracle (bitwise verify vs wire.py)
-template <int K4>
+template <int K4, bool USE_U = false>
 __global__ __launch_bounds__(256)
 void k_w11_decode_raw(const uint32_t* __restrict__ qw, int16_t* __restrict__ out, int ntiles) {
   const size_t gid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -147,7 +162,7 @@ void k_w11_decode_raw(const uint32_t* __restrict__ qw, int16_t* __restrict__ out
   uint32_t V[NW_V];
   load_pair_window<K4, false>(tp, q, V);
   int16_t* o = out + tile * 256 + q * 32;
-#define W11_RAW(U) o[U] = rdna24_raw_i16(ext16<step_start_bit<K4, U>()>(V));
+#define W11_RAW(U) o[U] = rdna24_raw_i16<USE_U>(ext16<step_start_bit<K4, U>()>(V));
   W11_RAW(0)  W11_RAW(1)  W11_RAW(2)  W11_RAW(3)  W11_RAW(4)  W11_RAW(5)  W11_RAW(6)  W11_RAW(7)
   W11_RAW(8)  W11_RAW(9)  W11_RAW(10) W11_RAW(11) W11_RAW(12) W11_RAW(13) W11_RAW(14) W11_RAW(15)
   W11_RAW(16) W11_RAW(17) W11_RAW(18) W11_RAW(19) W11_RAW(20) W11_RAW(21) W11_RAW(22) W11_RAW(23)
@@ -156,7 +171,7 @@ void k_w11_decode_raw(const uint32_t* __restrict__ qw, int16_t* __restrict__ out
 }
 
 // ---------------------------------------------------------------- Evaluate 1 tile (row pair q) dot xt[16] -> accumulate (a0, a1)
-template <int K4, bool NT_LOAD>
+template <int K4, bool NT_LOAD, bool USE_U = false>
 __device__ __forceinline__ void eval_w11_tile_m1(
     const uint32_t* __restrict__ tp, int q, const h2v xv[8], float& a0, float& a1) {
   constexpr int NW_V = (8 * K4 + 16 + 31) / 32;
@@ -164,12 +179,12 @@ __device__ __forceinline__ void eval_w11_tile_m1(
   load_pair_window<K4, NT_LOAD>(tp, q, V);
 
 #define W11_PAIR_R0(P) {                                                                          \
-    h2v w2 = rdna24_pair_centered(ext16<step_start_bit<K4, 2*(P)>()>(V),                          \
+    h2v w2 = rdna24_pair_centered<USE_U>(ext16<step_start_bit<K4, 2*(P)>()>(V),                          \
                                   ext16<step_start_bit<K4, 2*(P)+1>()>(V));                       \
     a0 = __builtin_amdgcn_fdot2(w2, xv[P], a0, false);                                            \
   }
 #define W11_PAIR_R1(P) {                                                                          \
-    h2v w2 = rdna24_pair_centered(ext16<step_start_bit<K4, 16 + 2*(P)>()>(V),                     \
+    h2v w2 = rdna24_pair_centered<USE_U>(ext16<step_start_bit<K4, 16 + 2*(P)>()>(V),                     \
                                   ext16<step_start_bit<K4, 16 + 2*(P)+1>()>(V));                  \
     a1 = __builtin_amdgcn_fdot2(w2, xv[P], a1, false);                                            \
   }
@@ -183,7 +198,7 @@ __device__ __forceinline__ void eval_w11_tile_m1(
 
 // ---------------------------------------------------------------- Standalone M=1 GEMV (rotated domain: y = Q * xt)
 // Grid: ceil(mt / 8) blocks of 256 threads (8 waves/block, 1 wave = 16 output rows across all nt col tiles).
-template <int K4>
+template <int K4, bool USE_U = false>
 __global__ __launch_bounds__(256)
 void k_w11_gemv_m1(const uint32_t* __restrict__ qw, const __half* __restrict__ scales,
                    const _Float16* __restrict__ xt, float* __restrict__ y,
@@ -206,14 +221,14 @@ void k_w11_gemv_m1(const uint32_t* __restrict__ qw, const __half* __restrict__ s
       __builtin_bit_cast(h2v, u1.x), __builtin_bit_cast(h2v, u1.y),
       __builtin_bit_cast(h2v, u1.z), __builtin_bit_cast(h2v, u1.w),
     };
-    eval_w11_tile_m1<K4, true>(row_qw + (size_t)j * (2 * K4), q, xv, a0, a1);
+    eval_w11_tile_m1<K4, true, USE_U>(row_qw + (size_t)j * (2 * K4), q, xv, a0, a1);
   }
   a0 += shx<8>(a0); a0 += shx<16>(a0);
   a1 += shx<8>(a1); a1 += shx<16>(a1);
   if (g == 0) {
     const int r0 = wave * 16 + 2 * q;
-    y[r0]     = a0 * (__half2float(scales[r0])     * HTR_CBSCALE);
-    y[r0 + 1] = a1 * (__half2float(scales[r0 + 1]) * HTR_CBSCALE);
+    y[r0]     = a0 * (__half2float(scales[r0])     * (USE_U ? HTR_CBSCALE_U : HTR_CBSCALE));
+    y[r0 + 1] = a1 * (__half2float(scales[r0 + 1]) * (USE_U ? HTR_CBSCALE_U : HTR_CBSCALE));
   }
 }
 
@@ -221,7 +236,7 @@ void k_w11_gemv_m1(const uint32_t* __restrict__ qw, const __half* __restrict__ s
 // One single launch handles all active top-k slots across heterogeneous per-expert K in {1.00..5.00}!
 // blockIdx.y = active slot s in 0..S_act-1 (reads expert id eid = topk_ids[s], offset & k4 uniform in SGPRs).
 // blockIdx.x = row-strip group (8 waves/block, 1 wave = 16 output rows).
-template <int K4>
+template <int K4, bool USE_U = false>
 __device__ __forceinline__ void run_moe_strip(
     const uint32_t* __restrict__ expert_qw, const _Float16* __restrict__ xt_row,
     int wave_i, int nt, int g, int q, float& a0, float& a1) {
@@ -237,10 +252,11 @@ __device__ __forceinline__ void run_moe_strip(
       __builtin_bit_cast(h2v, u1.x), __builtin_bit_cast(h2v, u1.y),
       __builtin_bit_cast(h2v, u1.z), __builtin_bit_cast(h2v, u1.w),
     };
-    eval_w11_tile_m1<K4, true>(row_qw + (size_t)j * (2 * K4), q, xv, a0, a1);
+    eval_w11_tile_m1<K4, true, USE_U>(row_qw + (size_t)j * (2 * K4), q, xv, a0, a1);
   }
 }
 
+template <bool USE_U = false>
 __global__ __launch_bounds__(256)
 void k_w11_moe_gemv_mixed(
     const uint32_t* __restrict__ pool,
@@ -267,16 +283,16 @@ void k_w11_moe_gemv_mixed(
 
   float a0 = 0.f, a1 = 0.f;
   switch (k4) {
-    case 4:  run_moe_strip<4>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 5:  run_moe_strip<5>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 6:  run_moe_strip<6>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 7:  run_moe_strip<7>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 8:  run_moe_strip<8>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 10: run_moe_strip<10>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 12: run_moe_strip<12>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 14: run_moe_strip<14>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 16: run_moe_strip<16>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
-    case 20: run_moe_strip<20>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 4:  run_moe_strip<4, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 5:  run_moe_strip<5, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 6:  run_moe_strip<6, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 7:  run_moe_strip<7, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 8:  run_moe_strip<8, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 10: run_moe_strip<10, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 12: run_moe_strip<12, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 14: run_moe_strip<14, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 16: run_moe_strip<16, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
+    case 20: run_moe_strip<20, USE_U>(expert_qw, xt_row, wave_i, nt, g, q, a0, a1); break;
     default: break;
   }
   a0 += shx<8>(a0); a0 += shx<16>(a0);
@@ -286,40 +302,32 @@ void k_w11_moe_gemv_mixed(
     const int r0 = wave_i * 16 + 2 * q;
     const __half* sc = scales + (size_t)eid * m;
     float* o = out + (size_t)slot * m;
-    o[r0]     = a0 * (__half2float(sc[r0])     * HTR_CBSCALE);
-    o[r0 + 1] = a1 * (__half2float(sc[r0 + 1]) * HTR_CBSCALE);
+    o[r0]     = a0 * (__half2float(sc[r0])     * (USE_U ? HTR_CBSCALE_U : HTR_CBSCALE));
+    o[r0 + 1] = a1 * (__half2float(sc[r0 + 1]) * (USE_U ? HTR_CBSCALE_U : HTR_CBSCALE));
   }
 }
 
 // ---------------------------------------------------------------- PyTorch Bindings
-torch::Tensor decode_raw_w11(torch::Tensor qw, int64_t k4) {
+torch::Tensor decode_raw_w11(torch::Tensor qw, int64_t k4, bool use_u = false) {
   TORCH_CHECK(qw.is_cuda() && qw.dtype() == torch::kInt32);
   qw = qw.contiguous();
-  const int64_t W = qw.size(-1);
-  TORCH_CHECK(W == 2 * k4, "qw last dim must equal 2*k4");
-  const int64_t ntiles = qw.numel() / W;
+  const int64_t ntiles = qw.numel() / (2 * k4);
   auto out = torch::empty({ntiles, 256}, qw.options().dtype(torch::kInt16));
   auto stream = at::hip::getCurrentHIPStream().stream();
-  int blocks = (int)((ntiles * 8 + 255) / 256);
+  const int blocks = (int)((ntiles * 8 + 255) / 256);
   const uint32_t* p = reinterpret_cast<const uint32_t*>(qw.data_ptr<int32_t>());
   int16_t* o = out.data_ptr<int16_t>();
+#define DEC_CASE(K) case K:   if (use_u) hipLaunchKernelGGL((k_w11_decode_raw<K, true>),  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles);   else       hipLaunchKernelGGL((k_w11_decode_raw<K, false>), dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles);   break;
   switch ((int)k4) {
-    case 4:  hipLaunchKernelGGL(k_w11_decode_raw<4>,  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 5:  hipLaunchKernelGGL(k_w11_decode_raw<5>,  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 6:  hipLaunchKernelGGL(k_w11_decode_raw<6>,  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 7:  hipLaunchKernelGGL(k_w11_decode_raw<7>,  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 8:  hipLaunchKernelGGL(k_w11_decode_raw<8>,  dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 10: hipLaunchKernelGGL(k_w11_decode_raw<10>, dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 12: hipLaunchKernelGGL(k_w11_decode_raw<12>, dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 14: hipLaunchKernelGGL(k_w11_decode_raw<14>, dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 16: hipLaunchKernelGGL(k_w11_decode_raw<16>, dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
-    case 20: hipLaunchKernelGGL(k_w11_decode_raw<20>, dim3(blocks), dim3(256), 0, stream, p, o, (int)ntiles); break;
+    DEC_CASE(4) DEC_CASE(5) DEC_CASE(6) DEC_CASE(7) DEC_CASE(8)
+    DEC_CASE(10) DEC_CASE(12) DEC_CASE(14) DEC_CASE(16) DEC_CASE(20)
     default: TORCH_CHECK(false, "unsupported k4=", k4);
   }
+#undef DEC_CASE
   return out;
 }
 
-torch::Tensor gemv_w11_m1(torch::Tensor qw, torch::Tensor scales, torch::Tensor xt, int64_t k4) {
+torch::Tensor gemv_w11_m1(torch::Tensor qw, torch::Tensor scales, torch::Tensor xt, int64_t k4, bool use_u = false) {
   TORCH_CHECK(qw.is_cuda() && qw.dtype() == torch::kInt32 && qw.dim() == 3);
   TORCH_CHECK(scales.is_cuda() && scales.dtype() == torch::kFloat16);
   TORCH_CHECK(xt.is_cuda() && xt.dtype() == torch::kFloat16);
@@ -333,24 +341,18 @@ torch::Tensor gemv_w11_m1(torch::Tensor qw, torch::Tensor scales, torch::Tensor 
   const __half* sc = reinterpret_cast<const __half*>(scales.data_ptr<at::Half>());
   const _Float16* xp = reinterpret_cast<const _Float16*>(xt.data_ptr<at::Half>());
   float* yp = y.data_ptr<float>();
+#define GEMV_CASE(K) case K:   if (use_u) hipLaunchKernelGGL((k_w11_gemv_m1<K, true>),  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt);   else       hipLaunchKernelGGL((k_w11_gemv_m1<K, false>), dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt);   break;
   switch ((int)k4) {
-    case 4:  hipLaunchKernelGGL(k_w11_gemv_m1<4>,  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 5:  hipLaunchKernelGGL(k_w11_gemv_m1<5>,  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 6:  hipLaunchKernelGGL(k_w11_gemv_m1<6>,  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 7:  hipLaunchKernelGGL(k_w11_gemv_m1<7>,  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 8:  hipLaunchKernelGGL(k_w11_gemv_m1<8>,  dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 10: hipLaunchKernelGGL(k_w11_gemv_m1<10>, dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 12: hipLaunchKernelGGL(k_w11_gemv_m1<12>, dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 14: hipLaunchKernelGGL(k_w11_gemv_m1<14>, dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 16: hipLaunchKernelGGL(k_w11_gemv_m1<16>, dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
-    case 20: hipLaunchKernelGGL(k_w11_gemv_m1<20>, dim3(blocks), dim3(256), 0, stream, p, sc, xp, yp, mt, nt); break;
+    GEMV_CASE(4) GEMV_CASE(5) GEMV_CASE(6) GEMV_CASE(7) GEMV_CASE(8)
+    GEMV_CASE(10) GEMV_CASE(12) GEMV_CASE(14) GEMV_CASE(16) GEMV_CASE(20)
     default: TORCH_CHECK(false, "unsupported k4=", k4);
   }
+#undef GEMV_CASE
   return y;
 }
 
 torch::Tensor moe_gemv_mixed_w11(torch::Tensor pool, torch::Tensor meta, torch::Tensor scales,
-                                 torch::Tensor xt, torch::Tensor topk_ids, int64_t m, int64_t n) {
+                                 torch::Tensor xt, torch::Tensor topk_ids, int64_t m, int64_t n, bool use_u = false) {
   TORCH_CHECK(pool.is_cuda() && pool.dtype() == torch::kInt32);
   TORCH_CHECK(meta.is_cuda() && meta.dtype() == torch::kInt64 && meta.dim() == 2 && meta.size(1) == 2);
   TORCH_CHECK(scales.is_cuda() && scales.dtype() == torch::kFloat16);
@@ -364,20 +366,36 @@ torch::Tensor moe_gemv_mixed_w11(torch::Tensor pool, torch::Tensor meta, torch::
   auto out = torch::empty({s_act, m}, xt.options().dtype(torch::kFloat32));
   auto stream = at::hip::getCurrentHIPStream().stream();
   dim3 grid((mt + 7) / 8, s_act);
-  hipLaunchKernelGGL(
-      k_w11_moe_gemv_mixed, grid, dim3(256), 0, stream,
-      reinterpret_cast<const uint32_t*>(pool.data_ptr<int32_t>()),
-      meta.data_ptr<int64_t>(),
-      reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()),
-      reinterpret_cast<const _Float16*>(xt.data_ptr<at::Half>()),
-      topk_ids.data_ptr<int64_t>(),
-      out.data_ptr<float>(),
-      mt, nt, xt_shared);
+  if (use_u) {
+    hipLaunchKernelGGL(
+        (k_w11_moe_gemv_mixed<true>), grid, dim3(256), 0, stream,
+        reinterpret_cast<const uint32_t*>(pool.data_ptr<int32_t>()),
+        meta.data_ptr<int64_t>(),
+        reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()),
+        reinterpret_cast<const _Float16*>(xt.data_ptr<at::Half>()),
+        topk_ids.data_ptr<int64_t>(),
+        out.data_ptr<float>(),
+        mt, nt, xt_shared);
+  } else {
+    hipLaunchKernelGGL(
+        (k_w11_moe_gemv_mixed<false>), grid, dim3(256), 0, stream,
+        reinterpret_cast<const uint32_t*>(pool.data_ptr<int32_t>()),
+        meta.data_ptr<int64_t>(),
+        reinterpret_cast<const __half*>(scales.data_ptr<at::Half>()),
+        reinterpret_cast<const _Float16*>(xt.data_ptr<at::Half>()),
+        topk_ids.data_ptr<int64_t>(),
+        out.data_ptr<float>(),
+        mt, nt, xt_shared);
+  }
   return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("decode_raw_w11", &decode_raw_w11, "HTR-W1.1 fractional-K raw integer oracle decode");
-  m.def("gemv_w11_m1", &gemv_w11_m1, "HTR-W1.1 fractional-K gfx1151 M=1 GEMV (rotated domain)");
-  m.def("moe_gemv_mixed_w11", &moe_gemv_mixed_w11, "HTR-W1.1 fused per-expert mixed-K MoE GEMV");
+  m.def("decode_raw_w11", &decode_raw_w11, "HTR-W1.1 fractional-K raw integer oracle decode",
+        py::arg("qw"), py::arg("k4"), py::arg("use_u") = false);
+  m.def("gemv_w11_m1", &gemv_w11_m1, "HTR-W1.1 fractional-K gfx1151 M=1 GEMV (rotated domain)",
+        py::arg("qw"), py::arg("scales"), py::arg("xt"), py::arg("k4"), py::arg("use_u") = false);
+  m.def("moe_gemv_mixed_w11", &moe_gemv_mixed_w11, "HTR-W1.1 fused per-expert mixed-K MoE GEMV",
+        py::arg("pool"), py::arg("meta"), py::arg("scales"), py::arg("xt"), py::arg("topk_ids"),
+        py::arg("m"), py::arg("n"), py::arg("use_u") = false);
 }

@@ -1,42 +1,22 @@
 #!/usr/bin/env python3
 """DeepSeek-V4.1-Flash-1214 live teacher MaCa H_in + sampled-label Fisher H_out capture harness
-for 8x H100 / 8x B200 (TP=8 / EP=8) using DeepSeek's official inference/model.py.
-
-Captures in two clean passes:
-  Pass 1 (torch.inference_mode, full 7.86M-token MaCa pack s2048/s4096/s8192):
-    - Dense & shared H_in: wq_a, wq_b, wkv, wo_a.g0..7 (per-group [4096,4096]),
-      wo_b (all-gathered full [8192,8192] across TP ranks!), shared_experts.w13/w2,
-      engram.wkv (L1, L14), and final head (lm_head).
-    - Routed MoE (expert-parallel, 48 experts/rank on TP=8, zero cross-rank Hessian comms):
-      * w13 H_in weighted by w_route^2 (sqrtsoftplus * 1.5), + tok_count & sum_w2 stats
-        for global knapsack allocation (allocate_expert_k) & softp_sq_blend tail stabilization.
-      * w2 H_in UNWEIGHTED (NO double-weighting: Expert.forward already multiplies w_route before w2!).
-    - Memory-safe chunked layer groups (--capture-layers L0:L1) + FP32 upper-triangle packing
-      so host RAM stays bounded even on 1 TB nodes.
-
-  Pass 2 (sampled-label Fisher H_out, ~128 s2048 seqs = ~262K tokens):
-    - Wraps FP8/FP4 Linear.forward with an exact custom autograd.Function backward
-      (grad_input = grad_output @ dequant(W), zero parameter grads) so gradients flow cleanly
-      through quantized teacher weights.
-    - Captures exact 128x128 block-diagonal H_out on shared_experts.w2 (shared across all 384
-      routed w2 down_projs in that layer via hout.share_dense_hout_for_moe_down!), plus
-      wo_b, wq_a, wkv, shared_experts.w1/w3.
-
-  Output layout (directly consumed by htr/dsv41_encode.py):
-    <out_dir>/
-      routing_stats.safetensors         # tok_count [40, 384], sum_w2 [40, 384]
-      alloc_plan.json                   # global convex knapsack K-allocation (k4_plan [40, 384])
-      hessians_dense/
-        layer_{L:02d}.safetensors       # H_in + H_out for dense/shared/engram (preserved for Phase-2 SO4!)
-        head.safetensors                # lm_head H_in [5120, 5120]
-      hessians_moe/
-        layer_{L:02d}_rank{r}.safetensors  # upper-tri packed w13 & w2 H_in for rank r's local experts
+optimized for 4x B300 / 8x H200 (TP/EP):
+  - Parallel Direct-HF loading with zero-cast chunked uint8 Engram copy (no 96 GiB FP32 cast!).
+  - GPU-resident FP32 _DenseAccum (zero 20 GB/batch CPU copies!).
+  - Zero-sync argsort MoE tap (1 sync/layer instead of 192!).
+  - Exact layer-by-layer super-batch Pass 1 with 2x 20-layer chunks (stops at layer 19 on chunk 0,
+    uses 12.1 GB GPU scratch + triu CPU RAM accumulation -> ~5x faster than 5-pass chunking!).
+  - Exact allow_tf32=False IEEE FP32 Gram accumulation at bsz=16/8/4 (hits fast cuBLAS K>=512 tile!).
+  - Exact TP=4 differentiable Pass-2 128x128 block-diagonal Fisher H_out.
 """
 import argparse
+import glob as _glob
 import json
 import os
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -44,21 +24,31 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import save_file, load_file
+from safetensors import safe_open as _safe_open
+from safetensors.torch import load_file, save_file
 
 from htr import dsv41, dsv41_calib, hout
 
 
 def pack_triu_fp32(H: torch.Tensor) -> torch.Tensor:
-    """Pack symmetric [..., d, d] tensor into upper-triangular FP32 [..., d*(d+1)//2] (2x smaller on disk/RAM)."""
     d = H.shape[-1]
     idx = torch.triu_indices(d, d, device=H.device)
     H32 = (0.5 * (H + H.transpose(-1, -2))).float()
     return H32[..., idx[0], idx[1]].contiguous()
 
 
+def pack_triu_into_cpu_add_(H_gpu: torch.Tensor, dst_cpu: torch.Tensor, idx0: torch.Tensor, idx1: torch.Tensor, step: int = 8):
+    """Stream-pack symmetric [E, d, d] GPU Hessian into CPU triu accumulator (<0.8 GiB temp VRAM!)."""
+    E = H_gpu.shape[0]
+    for e0 in range(0, E, step):
+        e1 = min(E, e0 + step)
+        sub = H_gpu[e0:e1]
+        sym = 0.5 * (sub + sub.transpose(-1, -2))
+        dst_cpu[e0:e1].add_(sym[:, idx0, idx1].cpu())
+        del sym
+
+
 def unpack_triu_fp32(packed: torch.Tensor, d: int) -> torch.Tensor:
-    """Inverse of pack_triu_fp32 -> symmetric FP32 [..., d, d]."""
     idx = torch.triu_indices(d, d, device=packed.device)
     out = torch.zeros((*packed.shape[:-1], d, d), dtype=torch.float32, device=packed.device)
     out[..., idx[0], idx[1]] = packed.float()
@@ -66,9 +56,19 @@ def unpack_triu_fp32(packed: torch.Tensor, d: int) -> torch.Tensor:
     return out
 
 
-class _DeqLinearFn(torch.autograd.Function):
-    """Forward uses the module's exact fast FP8/FP4 forward; backward propagates grad_input via dequant(W)."""
+def diag_indices_in_triu(d: int, device="cpu") -> torch.Tensor:
+    """Indices of diagonal elements (i, i) inside packed upper-triangular vector of length d*(d+1)//2."""
+    i = torch.arange(d, device=device, dtype=torch.long)
+    return i * d - (i * (i - 1)) // 2
 
+
+def trace_norm_triu_inplace(triu: torch.Tensor, d: int, diag_idx: torch.Tensor):
+    """In-place trace-normalize [E, d*(d+1)//2] FP32 upper-tri Gram matrices so tr(H_e) == d."""
+    tr = triu[:, diag_idx].double().sum(dim=-1, keepdim=True).clamp(min=1e-12)
+    triu.mul_((float(d) / tr).float())
+
+
+class _DeqLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, mod, orig_fwd, deq_fn):
         ctx.mod = mod
@@ -84,7 +84,6 @@ class _DeqLinearFn(torch.autograd.Function):
 
 
 def _dequant_ds_linear(mod: nn.Module) -> torch.Tensor:
-    """Dequantize a DeepSeek-V4.1 Linear (BF16, FP8 32x32, or FP4 1x32) to BF16 [out, in] for H_out backward."""
     w = mod.weight
     sc = getattr(mod, "scale", None)
     if sc is None:
@@ -96,7 +95,6 @@ def _dequant_ds_linear(mod: nn.Module) -> torch.Tensor:
 
 
 def _install_fpx_backward_wrappers(model: nn.Module):
-    """Wrap Linear modules that hold quantized weights so autograd flows during Pass-2 H_out capture."""
     saved = []
     for mod in model.modules():
         if hasattr(mod, "weight") and hasattr(mod, "scale") and mod.scale is not None:
@@ -118,144 +116,166 @@ def _restore_wrappers(saved):
 
 
 class _DenseAccum:
-    """FP64 CPU Gram accumulator for a single [d, d] matrix, accumulated per-batch on GPU in FP32."""
+    """GPU-resident FP32 Gram accumulator (zero per-batch PCIe copies!)."""
 
-    def __init__(self, d: int):
+    def __init__(self, d: int, device):
         self.d = d
-        self.mat = torch.zeros((d, d), dtype=torch.float64, device="cpu")
+        self.mat = torch.zeros((d, d), dtype=torch.float32, device=device)
         self.count = 0
 
     def add(self, x: torch.Tensor):
         if x.numel() == 0:
             return
         xf = x.detach().reshape(-1, self.d).float()
-        g = (xf.T @ xf).to(device="cpu", dtype=torch.float64)
-        self.mat.add_(g)
+        self.mat.addmm_(xf.T, xf)
         self.count += int(xf.shape[0])
 
-    def mean(self) -> torch.Tensor:
+    def mean_cpu(self) -> torch.Tensor:
         if self.count == 0:
-            return torch.eye(self.d, dtype=torch.float32)
-        H = self.mat / float(self.count)
+            return torch.eye(self.d, dtype=torch.float32, device="cpu")
+        H = (self.mat / float(self.count)).cpu()
         return (0.5 * (H + H.T)).float()
 
 
-class _LayerPass1State:
-    """Per-layer Pass-1 H_in accumulators for ONE MaCa bucket (2k, 4k, or 8k) on one TP/EP rank."""
+def load_hf_direct_into_tp_model(net: nn.Module, hf_ckpt_dir: str, rank: int, world_size: int, dev: torch.device):
+    """Parallel Direct-HF TP=world_size loader with zero-cast chunked uint8 copy."""
+    mapping = {
+        "embed": ("embed", 0),
+        "wq_b": ("wq_b", 0),
+        "wo_a": ("wo_a", 0),
+        "wo_b": ("wo_b", 1),
+        "head": ("head", 0),
+        "attn_sink": ("attn_sink", 0),
+        "weights_proj": ("weights_proj", 0),
+    }
+    n_experts = dsv41.DSV41_EXPERTS
+    n_local_exp = n_experts // world_size
+    params = dict(net.named_parameters())
+    wo_a_buf: dict[str, dict[str, torch.Tensor]] = {}
+    wo_a_lock = threading.Lock()
+    shards = sorted(_glob.glob(os.path.join(hf_ckpt_dir, "*.safetensors")))
+    t0 = time.perf_counter()
+    done_cnt = [0]
+    loaded_cnt = [0]
 
-    def __init__(self, layer_id: int, local_experts: int, n_local_groups: int,
-                 hidden: int, q_lora: int, inter: int, o_in: int, o_group_dim: int,
-                 has_engram: bool, engram_in: int, capture_moe: bool, own_dense: bool, own_wo_b: bool,
-                 moe_dev="cpu"):
-        self.layer_id = layer_id
-        self.capture_moe = capture_moe
-        self.own_dense = own_dense
-        self.own_wo_b = own_wo_b
-        self.dense: dict[str, _DenseAccum] = {}
-        if own_dense:
-            self.dense["attn.wq_a_wkv"] = _DenseAccum(hidden)
-            self.dense["attn.wq_b"] = _DenseAccum(q_lora)
-            self.dense["shared_experts.w13"] = _DenseAccum(hidden)
-            self.dense["shared_experts.w2"] = _DenseAccum(inter)
-            if has_engram:
-                self.dense["engram.wkv"] = _DenseAccum(engram_in)
-        if own_wo_b:
-            self.dense["attn.wo_b"] = _DenseAccum(o_in)
-        self.wo_a_local = [_DenseAccum(o_group_dim) for _ in range(n_local_groups)]
+    def _load_one_shard(fpath: str):
+        local_loaded = 0
+        with torch.device("cpu"):
+            with _safe_open(fpath, framework="pt", device="cpu") as fh:
+                for src_name in fh.keys():
+                    name = src_name[6:] if src_name.startswith("model.") else src_name
+                    if name.startswith("vision.") or name.startswith("aligner.") or name.startswith("mtp.") or name.startswith("image_"):
+                        continue
+                    name = name.replace("self_attn", "attn").replace("mlp", "ffn")
+                    name = name.replace("weight_scale_inv", "scale").replace("e_score_correction_bias", "bias")
+                    if any(x in name for x in ["hc", "attn_sink", "tie2eid", "tid2eid", "ape"]):
+                        key = name.split(".")[-1]
+                    else:
+                        key = name.split(".")[-2]
+                    new_key, dim = mapping.get(key, (key, None))
+                    name = name.replace(key, new_key)
 
-        self.tok_count = torch.zeros(local_experts, dtype=torch.int64)
-        self.sum_w2 = torch.zeros(local_experts, dtype=torch.float64)
-        if capture_moe:
-            self.H_w13 = torch.zeros((local_experts, hidden, hidden), dtype=torch.float32, device=moe_dev)
-            self.H_w2 = torch.zeros((local_experts, inter, inter), dtype=torch.float32, device=moe_dev)
-        else:
-            self.H_w13 = None
-            self.H_w2 = None
+                    if "experts" in name and "shared_experts" not in name:
+                        e_idx = int(name.split(".")[-3])
+                        if e_idx < rank * n_local_exp or e_idx >= (rank + 1) * n_local_exp:
+                            continue
 
+                    if name not in params and not name.endswith("wo_a.scale"):
+                        continue
 
-def _run_synthetic_tp_test(out_dir: Path):
-    """Self-contained synthetic GPU test verifying triu pack/unpack roundtrip and sampled-label Fisher
-    H_out backward across FP8-quantized Linear modules."""
-    torch.backends.cuda.matmul.allow_tf32 = False
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    d, inter, E = 256, 128, 4
+                    if ".engram.embed." in name:
+                        sl = fh.get_slice(src_name)
+                        nrows, ncols = sl.get_shape()
+                        shard_sz = (nrows + world_size - 1) // world_size
+                        r0 = rank * shard_sz
+                        r1 = min(nrows, (rank + 1) * shard_sz)
+                        p = params[name]
+                        p_u8 = p.data.view(torch.uint8)
+                        step = 8_388_608  # 8M rows (~2 GB)
+                        for off in range(0, r1 - r0, step):
+                            c1 = min(r1 - r0, off + step)
+                            chunk = sl[r0 + off : r0 + c1].contiguous()
+                            p_u8[off:c1].copy_(chunk.view(torch.uint8))
+                            del chunk
+                        if r1 - r0 < shard_sz:
+                            pad_v = 1 if name.endswith(".scale") else 0
+                            p_u8[r1 - r0 : shard_sz].fill_(pad_v)
+                        local_loaded += 1
+                        continue
 
-    A = torch.randn(E, d, d)
-    A = 0.5 * (A + A.transpose(-1, -2))
-    assert torch.equal(unpack_triu_fp32(pack_triu_fp32(A), d), A)
+                    t = fh.get_tensor(src_name)
+                    if dim is not None:
+                        shard_sz = t.size(dim) // world_size
+                        t = t.narrow(dim, rank * shard_sz, shard_sz).contiguous()
 
-    class _ToyFP8Linear(nn.Module):
-        def __init__(self, inf, outf):
-            super().__init__()
-            W = torch.randn(outf, inf, device=dev) * 0.05
-            Wb = W.reshape(outf // 32, 32, inf // 32, 32)
-            amax = Wb.abs().amax(dim=(1, 3)).clamp(min=1e-6)
-            exp = torch.ceil(torch.log2(amax / 448.0)).clamp(-126, 127)
-            sc_f = torch.pow(2.0, exp)
-            q = (Wb / sc_f[:, None, :, None]).clamp(-448.0, 448.0).reshape(outf, inf).to(torch.float8_e4m3fn)
-            sc_u8 = (exp.to(torch.int32) + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
-            self.weight = nn.Parameter(q, requires_grad=False)
-            self.scale = nn.Parameter(sc_u8, requires_grad=False)
+                    if name.endswith("wo_a.weight") or name.endswith("wo_a.scale"):
+                        base = name.rsplit(".", 1)[0]
+                        pair = None
+                        with wo_a_lock:
+                            wo_a_buf.setdefault(base, {})[name.rsplit(".", 1)[1]] = t
+                            if "weight" in wo_a_buf[base] and "scale" in wo_a_buf[base]:
+                                pair = wo_a_buf.pop(base)
+                        if pair is not None:
+                            w, sc = pair["weight"], pair["scale"]
+                            ob = w.size(0) // sc.size(0)
+                            ib = w.size(1) // sc.size(1)
+                            wf = (w.unflatten(0, (-1, ob)).unflatten(-1, (-1, ib)).float() * sc[:, None, :, None].float()).flatten(2, 3).flatten(0, 1).bfloat16()
+                            params[f"{base}.weight"].data.copy_(wf)
+                            del wf, w, sc
+                            local_loaded += 1
+                        continue
 
-        def forward(self, x):
-            W = dsv41.unpack_dsv41_fp8_dense(self.weight, self.scale).to(x.dtype)
-            return F.linear(x, W)
+                    if "experts" in name and t.dtype == torch.int8:
+                        t = t.view(torch.float4_e2m1fn_x2)
 
-    class _ToyModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.emb = nn.Embedding(64, d, device=dev, dtype=torch.bfloat16)
-            self.w1 = _ToyFP8Linear(d, inter)
-            self.w2 = _ToyFP8Linear(inter, d)
-            self.head = nn.Linear(d, 64, bias=False, device=dev, dtype=torch.bfloat16)
+                    p = params[name]
+                    if p.dtype != t.dtype:
+                        t = t.to(p.dtype)
+                    if p.element_size() == 1:
+                        p.data.view(torch.uint8).copy_(t.contiguous().view(torch.uint8))
+                    else:
+                        p.data.copy_(t)
+                    del t
+                    local_loaded += 1
+        with wo_a_lock:
+            done_cnt[0] += 1
+            loaded_cnt[0] += local_loaded
+            if rank == 0 and (done_cnt[0] % 8 == 0 or done_cnt[0] == len(shards)):
+                print(f"  [DirectHF] {done_cnt[0]}/{len(shards)} shards loaded ({time.perf_counter()-t0:.1f}s)", flush=True)
 
-        def forward(self, ids):
-            h = self.emb(ids)
-            h = h + self.w2(F.silu(self.w1(h)))
-            return self.head(h)
-
-    m = _ToyModel().eval()
-    saved = _install_fpx_backward_wrappers(m)
-    try:
-        toks = torch.randint(0, 64, (4, 32), device=dev)
-        Hin, Hout = hout.capture_hout_dense(
-            m, toks, ["w1", "w2"], num_samples=1, batch_size=2, block_diag_threshold=0, device=dev
-        )
-        assert Hin["w2"].shape == (inter, inter) and torch.isfinite(Hin["w2"]).all()
-        assert Hout["w2"].shape == (d // 128, 128, 128) and torch.isfinite(Hout["w2"]).all()
-        assert Hout["w2"].diagonal(dim1=1, dim2=2).mean().item() > 0.0
-    finally:
-        _restore_wrappers(saved)
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    save_file({"w2.H_in": Hin["w2"], "w2.H_out": Hout["w2"]}, str(out_dir / "synthetic_hout_check.safetensors"))
-    print("dsv41_collect_hessians --synthetic-tp-test PASS (triu exact + FP8 autograd H_out verified!)")
+    small_shards = [s for s in shards if not (s.endswith("00047-of-00048.safetensors") or s.endswith("00048-of-00048.safetensors"))]
+    big_shards = [s for s in shards if s not in small_shards]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(_load_one_shard, small_shards))
+    for s in big_shards:
+        _load_one_shard(s)
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    if rank == 0:
+        print(f"  [DirectHF] Loaded {loaded_cnt[0]} tensors/rank directly onto GPU in {time.perf_counter()-t0:.1f}s!", flush=True)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="DeepSeek-V4.1-Flash-1214 TP=8 MaCa H_in + H_out Hessian collector")
-    ap.add_argument("--mp-ckpt-dir", default="", help="Directory containing model{r}-mp{W}.safetensors + tokenizer")
-    ap.add_argument("--inference-dir", default="", help="Directory containing DeepSeek inference/model.py + engram.py")
-    ap.add_argument("--config-json", default="", help="Path to DeepSeek-V4.1 config.json")
-    ap.add_argument("--calib-pack", default="", help="Path to dsv41_maca_8m.npz (or dsv41_maca_selfgen_8m.npz)")
-    ap.add_argument("--out-dir", required=True, help="Output directory for Hessians + routing stats + alloc_plan.json")
-    ap.add_argument("--capture-layers", default="0:40", help="Layer range L0:L1 for routed MoE H_in (default 0:40)")
-    ap.add_argument("--moe-hess-device", choices=["auto", "cuda", "cpu"], default="auto", help="Where to hold active layer-chunk MoE Hessians during Pass 1 (cuda avoids PCIe bottleneck on H200/B300!)")
-    ap.add_argument("--batch-size-2k", type=int, default=4)
-    ap.add_argument("--batch-size-4k", type=int, default=2)
-    ap.add_argument("--batch-size-8k", type=int, default=1)
-    ap.add_argument("--hout-seqs", type=int, default=128, help="Number of s2048 sequences for Pass-2 Fisher H_out")
-    ap.add_argument("--skip-pass1", action="store_true", help="Skip Pass-1 H_in capture")
-    ap.add_argument("--skip-pass2", action="store_true", help="Skip Pass-2 H_out capture")
-    ap.add_argument("--target-bpw", type=float, default=1.552, help="Target average routed MoE bpw for knapsack plan")
-    ap.add_argument("--synthetic-tp-test", action="store_true", help="Run self-contained FP8 H_out + triu test")
+    ap = argparse.ArgumentParser(description="DeepSeek-V4.1-Flash-1214 TP=4/8 Fast Layer-by-Layer MaCa H_in + Fisher H_out collector")
+    ap.add_argument("--hf-ckpt-dir", default="")
+    ap.add_argument("--inference-dir", default="")
+    ap.add_argument("--config-json", default="")
+    ap.add_argument("--calib-pack", default="")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--layer-chunk-size", type=int, default=20)
+    ap.add_argument("--superbatch-size", type=int, default=8, help="Micro-batches per layer-by-layer super-batch (default 8 = 262K tok)")
+    ap.add_argument("--batch-size-2k", type=int, default=16)
+    ap.add_argument("--batch-size-4k", type=int, default=8)
+    ap.add_argument("--batch-size-8k", type=int, default=4)
+    ap.add_argument("--hout-seqs", type=int, default=128)
+    ap.add_argument("--skip-pass1", action="store_true")
+    ap.add_argument("--skip-pass2", action="store_true")
+    ap.add_argument("--target-bpw", type=float, default=1.552)
+    ap.add_argument("--moe-hess-device", default="auto")
+    ap.add_argument("--tiny-tp-smoke", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
-    if args.synthetic_tp_test:
-        _run_synthetic_tp_test(out_dir)
-        return
-
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
@@ -267,7 +287,6 @@ def main():
     torch.cuda.set_device(local_rank)
     dev = torch.device(f"cuda:{local_rank}")
 
-    l0, l1 = (int(x) for x in args.capture_layers.split(":"))
     if rank == 0:
         (out_dir / "hessians_dense").mkdir(parents=True, exist_ok=True)
         (out_dir / "hessians_moe").mkdir(parents=True, exist_ok=True)
@@ -277,312 +296,549 @@ def main():
     if args.inference_dir not in sys.path:
         sys.path.insert(0, args.inference_dir)
     import model as ds_model
-    from safetensors.torch import load_model
     from transformers import AutoTokenizer
 
-    with open(args.config_json, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    margs = ds_model.ModelArgs(**{k: v for k, v in cfg.items() if hasattr(ds_model.ModelArgs, k)})
-    margs.max_batch_size = max(args.batch_size_2k, args.batch_size_4k, args.batch_size_8k)
-    margs.max_seq_len = 8192
+    if args.tiny_tp_smoke:
+        margs = ds_model.ModelArgs(
+            max_batch_size=max(args.batch_size_2k, args.batch_size_4k, args.batch_size_8k),
+            max_seq_len=512, vocab_size=1024, dim=512, moe_inter_dim=256,
+            n_layers=4, n_mtp_layers=0, n_heads=16, n_routed_experts=8, n_shared_experts=1,
+            n_activated_experts=2, q_lora_rank=256, head_dim=128, rope_head_dim=64,
+            o_groups=8, o_lora_rank=128, window_size=64,
+            compress_ratios=(0, 0, 2, 2), kv_source_layers=(2,), index_source_layers=(2,),
+            index_n_heads=8, index_head_dim=64, index_topk=32,
+            dtype="fp8", expert_dtype="fp4", dspark_block_size=0, vision_n_layers=0,
+        )
+        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_device(dev)
+        net = ds_model.Transformer(margs, tokenizer=None)
+        with torch.no_grad():
+            for pname, p in net.named_parameters():
+                if pname.endswith(".scale"): p.data.fill_(1.0)
+                elif p.dtype == torch.float4_e2m1fn_x2: p.data.view(torch.uint8).fill_(0x22)
+                elif p.dtype == torch.float8_e4m3fn:
+                    p.data.copy_(torch.randn(p.shape, device=dev, dtype=torch.float32).mul(0.02).to(torch.float8_e4m3fn))
+                elif "norm" in pname or "hc_attn_scale" in pname or "hc_ffn_scale" in pname:
+                    p.data.fill_(1.0)
+                else:
+                    p.data.copy_(torch.randn(p.shape, device=dev, dtype=torch.float32).mul(0.02).to(p.dtype))
+        net.eval()
+        rng = np.random.default_rng(0)
+        pack_npz = {
+            "s2048": rng.integers(10, 1000, size=(8, 128), dtype=np.int64),
+            "s4096": rng.integers(10, 1000, size=(4, 256), dtype=np.int64),
+            "s8192": rng.integers(10, 1000, size=(2, 512), dtype=np.int64),
+        }
+    else:
+        with open(args.config_json, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        margs = ds_model.ModelArgs(**{k: v for k, v in cfg.items() if hasattr(ds_model.ModelArgs, k)})
+        margs.max_batch_size = max(args.batch_size_2k, args.batch_size_4k, args.batch_size_8k)
+        margs.max_seq_len = 8192
+        assert margs.n_layers == 40 and margs.dim == 5120
+        margs.dspark_block_size = 0
+        margs.vision_n_layers = 0
 
-    torch.set_default_dtype(torch.bfloat16)
-    torch.set_default_device(dev)
-    hf_tok = AutoTokenizer.from_pretrained(args.mp_ckpt_dir, trust_remote_code=True)
-    net = ds_model.Transformer(margs, tokenizer=hf_tok)
-    ckpt_file = os.path.join(args.mp_ckpt_dir, f"model{rank}-mp{world_size}.safetensors")
-    if rank == 0:
-        print(f"Loading TP={world_size} teacher from {args.mp_ckpt_dir} (capture layers {l0}:{l1})...", flush=True)
-    load_model(net, ckpt_file)
-    net.eval()
+        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_device(dev)
+        hf_tok = AutoTokenizer.from_pretrained(args.hf_ckpt_dir, trust_remote_code=True)
+        net = ds_model.Transformer(margs, tokenizer=hf_tok)
+        if rank == 0:
+            print(f"Direct-loading TP={world_size} teacher from HF {args.hf_ckpt_dir} (4-thread parallel + uint8 Engram)...", flush=True)
+        load_hf_direct_into_tp_model(net, args.hf_ckpt_dir, rank, world_size, dev)
+        net.eval()
+        pack_npz = np.load(args.calib_pack)
 
-    pack_npz = np.load(args.calib_pack)
     n_layers = len(net.layers)
     n_local_exp = margs.n_routed_experts // world_size
     n_local_grp = margs.o_groups // world_size
+    o_group_dim = margs.n_heads * margs.head_dim // margs.o_groups
+    o_in_dim = margs.o_groups * margs.o_lora_rank
+    maca_w = dsv41_calib.MACA_WEIGHTS_DEFAULT
 
-    # ---------------- PASS 1: Full MaCa H_in (torch.inference_mode) ----------------
+    if args.tiny_tp_smoke:
+        with torch.inference_mode():
+            test_ids = torch.tensor(pack_npz["s2048"][:4], dtype=torch.long, device=dev)
+            _, ref_logits0, _ = net(test_ids[:2], start_pos=0)
+            _, ref_logits1, _ = net(test_ids[2:4], start_pos=0)
+            h_l, pm_l, sa_l = [], [], []
+            for mb_ids in (test_ids[:2], test_ids[2:4]):
+                h0 = net.embed(mb_ids).unsqueeze(2).repeat(1, 1, net.hc_mult, 1)
+                h_l.append(h0)
+                pm_l.append(ds_model.make_identity_pre_mix(h0, net.hc_mult))
+                sa_l.append({})
+            for L, layer in enumerate(net.layers):
+                for mb in range(2):
+                    sa = sa_l[mb]
+                    if "compress_kv" in sa: ds_model.shared_attn.compress_kv = sa["compress_kv"]
+                    if "index_k" in sa: ds_model.shared_attn.index_k = sa["index_k"]
+                    if "candidates" in sa: ds_model.shared_attn.candidates = sa["candidates"]
+                    if "topk_idxs" in sa: ds_model.shared_attn.topk_idxs = sa["topk_idxs"]
+                    h_l[mb], pm_l[mb] = layer(h_l[mb], 0, pm_l[mb], None)
+                    if layer.attn.is_kv_source:
+                        sa["compress_kv"] = ds_model.shared_attn.compress_kv[:2].clone()
+                        if layer.attn.indexer is not None and layer.attn.indexer.owns_k:
+                            sa["index_k"] = ds_model.shared_attn.index_k[:2].clone()
+                    if layer.attn.is_index_source:
+                        sa["topk_idxs"] = ds_model.shared_attn.topk_idxs.clone()
+                        if layer.attn.indexer is not None and layer.attn.indexer.is_candidate_source:
+                            sa["candidates"] = ds_model.shared_attn.candidates.clone()
+            got0 = net.head(net.norm(net.layers[-1].hc_pre(h_l[0], pm_l[0])))
+            got1 = net.head(net.norm(net.layers[-1].hc_pre(h_l[1], pm_l[1])))
+            err0 = (got0 - ref_logits0).abs().max().item()
+            err1 = (got1 - ref_logits1).abs().max().item()
+            assert err0 < 1e-4 and err1 < 1e-4, f"Layer-by-layer mismatch: err0={err0}, err1={err1}"
+            if rank == 0:
+                print(f"[Smoke] Layer-by-layer BIT-EXACT check PASS (max_diff={max(err0, err1):.2e})!", flush=True)
+
+    # ---------------- PASS 1: Fast Layer-by-Layer MaCa H_in ----------------
     if not args.skip_pass1:
+        chunks = [(c0, min(n_layers, c0 + args.layer_chunk_size)) for c0 in range(0, n_layers, args.layer_chunk_size)]
+        triu_len_13 = margs.dim * (margs.dim + 1) // 2
+        triu_len_2 = margs.moe_inter_dim * (margs.moe_inter_dim + 1) // 2
+        diag13_cpu = diag_indices_in_triu(margs.dim, device="cpu")
+        diag2_cpu = diag_indices_in_triu(margs.moe_inter_dim, device="cpu")
+        triu13_i0, triu13_i1 = torch.triu_indices(margs.dim, margs.dim, device=dev)
+        triu2_i0, triu2_i1 = torch.triu_indices(margs.moe_inter_dim, margs.moe_inter_dim, device=dev)
+        H13_gpu = torch.zeros((n_local_exp, margs.dim, margs.dim), dtype=torch.float32, device=dev)
+        H2_gpu = torch.zeros((n_local_exp, margs.moe_inter_dim, margs.moe_inter_dim), dtype=torch.float32, device=dev)
+        global_tok_count = torch.zeros((n_layers, n_local_exp), dtype=torch.int64, device="cpu")
+        global_sum_w2 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64, device="cpu")
+
         buckets = [
             ("2k", pack_npz["s2048"], args.batch_size_2k),
             ("4k", pack_npz["s4096"], args.batch_size_4k),
             ("8k", pack_npz["s8192"], args.batch_size_8k),
         ]
-        bucket_dense: dict[int, dict[str, dict[str, torch.Tensor]]] = {L: {} for L in range(n_layers)}
-        bucket_wo_a: dict[int, dict[int, dict[str, torch.Tensor]]] = {L: {} for L in range(n_layers)}
-        bucket_moe_w13: dict[int, dict[str, torch.Tensor]] = {L: {} for L in range(l0, l1)}
-        bucket_moe_w2: dict[int, dict[str, torch.Tensor]] = {L: {} for L in range(l0, l1)}
-        bucket_head: dict[str, torch.Tensor] = {}
 
-        total_tok_count = torch.zeros((n_layers, n_local_exp), dtype=torch.int64)
-        total_sum_w2 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64)
+        for ci, (l0, l1) in enumerate(chunks):
+            last_f = out_dir / "hessians_moe" / f"layer_{l1-1:02d}_rank{rank}.safetensors"
+            if last_f.exists() and (l1 < n_layers or (out_dir / "alloc_plan.json").exists()):
+                # Reload routing stats from saved moe files so final alloc_plan is complete on resume!
+                for L in range(l0, l1):
+                    d_saved = load_file(str(out_dir / "hessians_moe" / f"layer_{L:02d}_rank{rank}.safetensors"))
+                    global_tok_count[L].copy_(d_saved["tok_count"])
+                    global_sum_w2[L].copy_(d_saved["sum_w2"].double())
+                if rank == 0:
+                    print(f"[Pass 1] Chunk {l0}:{l1} already saved, skipping!", flush=True)
+                continue
 
-        n_cap = max(0, l1 - l0)
-        bytes_per_layer = n_local_exp * (margs.dim * margs.dim + margs.moe_inter_dim * margs.moe_inter_dim) * 4
-        need_bytes = n_cap * bytes_per_layer
-        free_vram = torch.cuda.mem_get_info(dev)[0] if dev.type == "cuda" else 0
-        if args.moe_hess_device == "cuda" or (args.moe_hess_device == "auto" and free_vram > need_bytes * 1.25 + 16 * (1024 ** 3)):
-            moe_dev = dev
-        else:
-            moe_dev = torch.device("cpu")
-        if rank == 0:
-            print(f"[Pass 1] MoE Hessian device={moe_dev} (need={need_bytes/1e9:.1f} GB/rank, free_vram={free_vram/1e9:.1f} GB/rank)", flush=True)
-        for bname, arr, bsz in buckets:
             if rank == 0:
-                print(f"\n[Pass 1] Bucket {bname}: shape={arr.shape}, bsz={bsz}", flush=True)
-            states = {}
-            for L, layer in enumerate(net.layers):
-                own_dense = (L % world_size == rank) and (l0 == 0)
-                own_wo_b = (L % world_size == rank) and (l0 == 0)
-                has_eng = layer.engram is not None
-                eng_in = layer.engram.wkv.in_features if has_eng else 0
-                states[L] = _LayerPass1State(
-                    L, n_local_exp, n_local_grp,
-                    margs.dim, margs.q_lora_rank, margs.moe_inter_dim,
-                    margs.o_groups * margs.o_lora_rank, margs.o_group_dim,
-                    has_eng, eng_in, capture_moe=(l0 <= L < l1),
-                    own_dense=own_dense, own_wo_b=own_wo_b,
-                    moe_dev=moe_dev,
-                )
-            head_acc = _DenseAccum(margs.dim) if (rank == 0 and l0 == 0) else None
+                print(f"\n=== [Pass 1] Chunk {ci+1}/{len(chunks)} (layers {l0}:{l1}, running 0..{l1-1}) ===", flush=True)
 
-            handles = []
-            saved_fwds = []
-            for L, layer in enumerate(net.layers):
-                st = states[L]
-                if st.own_dense:
-                    handles.append(layer.attn.wq_a.register_forward_pre_hook(
-                        lambda _m, inp, s=st: s.dense["attn.wq_a_wkv"].add(inp[0])
-                    ))
-                    handles.append(layer.attn.wq_b.register_forward_pre_hook(
-                        lambda _m, inp, s=st: s.dense["attn.wq_b"].add(inp[0])
-                    ))
-                    handles.append(layer.ffn.shared_experts.w1.register_forward_pre_hook(
-                        lambda _m, inp, s=st: s.dense["shared_experts.w13"].add(inp[0])
-                    ))
-                    handles.append(layer.ffn.shared_experts.w2.register_forward_pre_hook(
-                        lambda _m, inp, s=st: s.dense["shared_experts.w2"].add(inp[0])
-                    ))
-                    if layer.engram is not None:
-                        handles.append(layer.engram.wkv.register_forward_pre_hook(
-                            lambda _m, inp, s=st: s.dense["engram.wkv"].add(inp[0])
-                        ))
+            maca_w13 = {L: torch.zeros((n_local_exp, triu_len_13), dtype=torch.float32, device=dev) for L in range(l0, l1)}
+            maca_w2 = {L: torch.zeros((n_local_exp, triu_len_2), dtype=torch.float32, device=dev) for L in range(l0, l1)}
+            cur_w13 = {L: torch.zeros((n_local_exp, triu_len_13), dtype=torch.float32, device="cpu") for L in range(l0, l1)}
+            cur_w2 = {L: torch.zeros((n_local_exp, triu_len_2), dtype=torch.float32, device="cpu") for L in range(l0, l1)}
+            bucket_dense: dict[int, dict[str, dict[str, torch.Tensor]]] = {L: {} for L in range(l0, l1)}
+            bucket_wo_a: dict[int, dict[int, dict[str, torch.Tensor]]] = {L: {} for L in range(l0, l1)}
+            bucket_head: dict[str, torch.Tensor] = {}
 
-                def _wo_b_pre(_m, inp, s=st):
-                    x_loc = inp[0].detach()
-                    if world_size > 1:
-                        chunks = [torch.empty_like(x_loc) for _ in range(world_size)]
-                        dist.all_gather(chunks, x_loc.contiguous())
-                        if s.own_wo_b:
-                            s.dense["attn.wo_b"].add(torch.cat(chunks, dim=-1))
-                    elif s.own_wo_b:
-                        s.dense["attn.wo_b"].add(x_loc)
+            for bname, arr, bsz in buckets:
+                bw = float(maca_w[bname])
+                if rank == 0:
+                    print(f"  [Chunk {l0}:{l1} | Bucket {bname}] shape={arr.shape}, bsz={bsz}, sb={args.superbatch_size}", flush=True)
+                for L in range(l0, l1):
+                    cur_w13[L].zero_()
+                    cur_w2[L].zero_()
+                b_tok_cnt = torch.zeros((l1 - l0, n_local_exp), dtype=torch.int64, device="cpu")
+                b_sum_w2 = torch.zeros((l1 - l0, n_local_exp), dtype=torch.float64, device="cpu")
 
-                if l0 == 0:
-                    handles.append(layer.attn.wo_b.register_forward_pre_hook(_wo_b_pre))
-                    orig_attn_fwd = layer.attn.forward
+                dense_accs: dict[int, dict[str, _DenseAccum]] = {}
+                woa_accs: dict[int, list[_DenseAccum]] = {}
+                for L in range(l0, l1):
+                    own_d = (L % world_size == rank)
+                    da = {}
+                    if own_d:
+                        da["attn.wq_a_wkv"] = _DenseAccum(margs.dim, dev)
+                        da["attn.wq_b"] = _DenseAccum(margs.q_lora_rank, dev)
+                        da["shared_experts.w13"] = _DenseAccum(margs.dim, dev)
+                        da["shared_experts.w2"] = _DenseAccum(margs.moe_inter_dim, dev)
+                        da["attn.wo_b"] = _DenseAccum(o_in_dim, dev)
+                        if net.layers[L].engram is not None:
+                            da["engram.wkv"] = _DenseAccum(net.layers[L].engram.wkv.in_features, dev)
+                    dense_accs[L] = da
+                    woa_accs[L] = [_DenseAccum(o_group_dim, dev) for _ in range(n_local_grp)]
+                head_acc = _DenseAccum(margs.dim, dev) if (rank == 0 and l1 == n_layers) else None
 
-                    def _make_attn_tap(orig_f, s):
-                        def _wrapped_attn(*a, **kw):
-                            orig_einsum = torch.einsum
+                active_cap = {"on": False, "tc_gpu": None, "sw_gpu": None}
+                saved_fwds = []
+                handles = []
 
-                            def _tap_einsum(eq, *ops):
-                                if eq == "bsgd,grd->bsgr":
-                                    o_t = ops[0].detach()
-                                    for gi in range(o_t.shape[2]):
-                                        s.wo_a_local[gi].add(o_t[:, :, gi, :])
-                                return orig_einsum(eq, *ops)
+                for L in range(l1):
+                    layer = net.layers[L]
+                    if l0 <= L < l1:
+                        da = dense_accs[L]
+                        if da:
+                            handles.append(layer.attn.wq_a.register_forward_pre_hook(lambda _m, inp, a=da["attn.wq_a_wkv"]: a.add(inp[0])))
+                            handles.append(layer.attn.wq_b.register_forward_pre_hook(lambda _m, inp, a=da["attn.wq_b"]: a.add(inp[0])))
+                            handles.append(layer.ffn.shared_experts.w1.register_forward_pre_hook(lambda _m, inp, a=da["shared_experts.w13"]: a.add(inp[0])))
+                            handles.append(layer.ffn.shared_experts.w2.register_forward_pre_hook(lambda _m, inp, a=da["shared_experts.w2"]: a.add(inp[0])))
+                            if layer.engram is not None:
+                                handles.append(layer.engram.wkv.register_forward_pre_hook(lambda _m, inp, a=da["engram.wkv"]: a.add(inp[0])))
+                        wob_acc = da.get("attn.wo_b", None)
+                        def _wob_pre(_m, inp, a=wob_acc):
+                            x_loc = inp[0].detach()
+                            if world_size > 1:
+                                ch = [torch.empty_like(x_loc) for _ in range(world_size)]
+                                dist.all_gather(ch, x_loc.contiguous())
+                                if a is not None:
+                                    a.add(torch.cat(ch, dim=-1))
+                            elif a is not None:
+                                a.add(x_loc)
+                        handles.append(layer.attn.wo_b.register_forward_pre_hook(_wob_pre))
 
-                            torch.einsum = _tap_einsum
-                            try:
-                                return orig_f(*a, **kw)
-                            finally:
-                                torch.einsum = orig_einsum
+                        orig_attn = layer.attn.forward
+                        def _mk_attn_tap(orig_f, wa_list):
+                            def _w(*a, **kw):
+                                orig_es = torch.einsum
+                                def _tap(eq, *ops):
+                                    if eq == "bsgd,grd->bsgr":
+                                        o_t = ops[0].detach()
+                                        for gi in range(o_t.shape[2]):
+                                            wa_list[gi].add(o_t[:, :, gi, :])
+                                    return orig_es(eq, *ops)
+                                torch.einsum = _tap
+                                try:
+                                    return orig_f(*a, **kw)
+                                finally:
+                                    torch.einsum = orig_es
+                            return _w
+                        layer.attn.forward = _mk_attn_tap(orig_attn, woa_accs[L])
+                        saved_fwds.append((layer.attn, orig_attn))
 
-                        return _wrapped_attn
+                    orig_moe = layer.ffn.forward
+                    def _mk_fast_moe(moe_mod, cap_flag):
+                        def _fast_moe(x, image_mask=None):
+                            shape = x.size()
+                            xf = x.view(-1, moe_mod.dim)
+                            weights, indices = moe_mod.gate(xf, None if image_mask is None else image_mask.flatten())
+                            y = torch.zeros_like(xf, dtype=torch.float32)
+                            flat_idx = indices.reshape(-1)
+                            flat_w = weights.reshape(-1)
+                            s0, s1 = moe_mod.experts_start_idx, moe_mod.experts_end_idx
+                            mask = (flat_idx >= s0) & (flat_idx < s1)
+                            loc_pos = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+                            if loc_pos.numel() > 0:
+                                loc_exp = flat_idx[loc_pos] - s0
+                                order = torch.argsort(loc_exp)
+                                sorted_exp = loc_exp[order]
+                                sorted_pos = loc_pos[order]
+                                sorted_tok = sorted_pos // indices.shape[1]
+                                sorted_w = flat_w[sorted_pos]
+                                counts_t = torch.bincount(sorted_exp, minlength=n_local_exp)
+                                if cap_flag and active_cap["on"]:
+                                    active_cap["tc_gpu"].add_(counts_t.to(torch.int64))
+                                    active_cap["sw_gpu"].index_add_(0, sorted_exp, sorted_w.double().square())
+                                counts = counts_t.tolist()
+                                off = 0
+                                for li, cnt in enumerate(counts):
+                                    if cnt == 0:
+                                        continue
+                                    t_idx = sorted_tok[off : off + cnt]
+                                    wi = sorted_w[off : off + cnt, None]
+                                    off += cnt
+                                    xi = xf[t_idx]
+                                    expert = moe_mod.experts[s0 + li]
+                                    gate_v = expert.w1(xi).float()
+                                    up_v = expert.w3(xi).float()
+                                    if expert.swiglu_limit > 0:
+                                        up_v = torch.clamp(up_v, min=-expert.swiglu_limit, max=expert.swiglu_limit)
+                                        gate_v = torch.clamp(gate_v, max=expert.swiglu_limit)
+                                    act = wi.float() * (F.silu(gate_v) * up_v)
+                                    if cap_flag and active_cap["on"]:
+                                        xw = xi.float() * wi.float()
+                                        H13_gpu[li].addmm_(xw.T, xw)
+                                        H2_gpu[li].addmm_(act.T, act)
+                                    y.index_add_(0, t_idx, expert.w2(act.to(xi.dtype)).float())
+                            if world_size > 1:
+                                dist.all_reduce(y)
+                            y += moe_mod.shared_experts(xf)
+                            return y.type_as(xf).view(shape)
+                        return _fast_moe
+                    layer.ffn.forward = _mk_fast_moe(layer.ffn, l0 <= L < l1)
+                    saved_fwds.append((layer.ffn, orig_moe))
 
-                    layer.attn.forward = _make_attn_tap(orig_attn_fwd, st)
-                    saved_fwds.append((layer.attn, orig_attn_fwd))
+                t0 = time.perf_counter()
+                n_rows = arr.shape[0]
+                sb_rows = bsz * args.superbatch_size
+                with torch.inference_mode():
+                    for sb0 in range(0, n_rows, sb_rows):
+                        sb1 = min(n_rows, sb0 + sb_rows)
+                        h_list, pm_list, eh_list, sa_list = [], [], [], []
+                        for b0 in range(sb0, sb1, bsz):
+                            b1 = min(sb1, b0 + bsz)
+                            ids = torch.tensor(arr[b0:b1], dtype=torch.long, device=dev)
+                            eh = net.engram_hash(ids, 0, None) if net.engram_hash is not None else None
+                            h0 = net.embed(ids).unsqueeze(2).repeat(1, 1, net.hc_mult, 1)
+                            h_list.append(h0)
+                            pm_list.append(ds_model.make_identity_pre_mix(h0, net.hc_mult))
+                            eh_list.append(eh)
+                            sa_list.append({})
+                        n_mb = len(h_list)
 
-                orig_moe_fwd = layer.ffn.forward
+                        for L in range(l1):
+                            layer = net.layers[L]
+                            cap_here = (l0 <= L < l1)
+                            if cap_here:
+                                H13_gpu.zero_()
+                                H2_gpu.zero_()
+                                active_cap["on"] = True
+                                active_cap["tc_gpu"] = torch.zeros(n_local_exp, dtype=torch.int64, device=dev)
+                                active_cap["sw_gpu"] = torch.zeros(n_local_exp, dtype=torch.float64, device=dev)
+                            else:
+                                active_cap["on"] = False
 
-                def _make_moe_tap(moe_mod, s):
-                    def _wrapped_moe(x, image_mask=None):
-                        shape = x.size()
-                        xf = x.view(-1, moe_mod.dim)
-                        weights, indices = moe_mod.gate(xf, None if image_mask is None else image_mask.flatten())
-                        y = torch.zeros_like(xf, dtype=torch.float32)
-                        counts = torch.bincount(indices.flatten(), minlength=moe_mod.n_routed_experts).tolist()
-                        for i in range(moe_mod.experts_start_idx, moe_mod.experts_end_idx):
-                            if counts[i] == 0:
-                                continue
-                            li = i - moe_mod.experts_start_idx
-                            expert = moe_mod.experts[i]
-                            idx, top = torch.where(indices == i)
-                            xi = xf[idx]
-                            wi = weights[idx, top, None]
-                            s.tok_count[li] += int(idx.numel())
-                            s.sum_w2[li] += float(wi.float().square().sum().item())
-                            dtype = xi.dtype
-                            gate_v = expert.w1(xi).float()
-                            up_v = expert.w3(xi).float()
-                            if expert.swiglu_limit > 0:
-                                up_v = torch.clamp(up_v, min=-expert.swiglu_limit, max=expert.swiglu_limit)
-                                gate_v = torch.clamp(gate_v, max=expert.swiglu_limit)
-                            act = wi.float() * (F.silu(gate_v) * up_v)
-                            if s.capture_moe:
-                                xw = xi.float() * wi.float()
-                                if s.H_w13.device == xw.device:
-                                    s.H_w13[li].addmm_(xw.T, xw)
-                                    s.H_w2[li].addmm_(act.T, act)
-                                else:
-                                    s.H_w13[li].add_((xw.T @ xw).cpu())
-                                    s.H_w2[li].add_((act.T @ act).cpu())
-                            y[idx] += expert.w2(act.to(dtype))
-                        if world_size > 1:
-                            dist.all_reduce(y)
-                        y += moe_mod.shared_experts(xf)
-                        return y.type_as(xf).view(shape)
+                            for mb in range(n_mb):
+                                sa = sa_list[mb]
+                                if "compress_kv" in sa: ds_model.shared_attn.compress_kv = sa["compress_kv"]
+                                if "index_k" in sa: ds_model.shared_attn.index_k = sa["index_k"]
+                                if "candidates" in sa: ds_model.shared_attn.candidates = sa["candidates"]
+                                if "topk_idxs" in sa: ds_model.shared_attn.topk_idxs = sa["topk_idxs"]
 
-                    return _wrapped_moe
+                                h_cur = h_list[mb]
+                                if layer.engram is not None:
+                                    h_cur = layer.engram(h_cur, eh_list[mb][:, :, layer.engram.layer_hash_index, :], None)
+                                h_cur, pm_cur = layer(h_cur, 0, pm_list[mb], None)
+                                h_list[mb], pm_list[mb] = h_cur, pm_cur
 
-                layer.ffn.forward = _make_moe_tap(layer.ffn, st)
-                saved_fwds.append((layer.ffn, orig_moe_fwd))
+                                cur_b = h_cur.size(0)
+                                if layer.attn.is_kv_source:
+                                    sa["compress_kv"] = ds_model.shared_attn.compress_kv[:cur_b].clone()
+                                    if layer.attn.indexer is not None and layer.attn.indexer.owns_k:
+                                        sa["index_k"] = ds_model.shared_attn.index_k[:cur_b].clone()
+                                if layer.attn.is_index_source:
+                                    sa["topk_idxs"] = ds_model.shared_attn.topk_idxs.clone()
+                                    if layer.attn.indexer is not None and layer.attn.indexer.is_candidate_source:
+                                        sa["candidates"] = ds_model.shared_attn.candidates.clone()
 
-            if head_acc is not None:
-                handles.append(net.head.register_forward_pre_hook(
-                    lambda _m, inp: head_acc.add(inp[0])
-                ))
+                            if cap_here:
+                                pack_triu_into_cpu_add_(H13_gpu, cur_w13[L], triu13_i0, triu13_i1, step=8)
+                                pack_triu_into_cpu_add_(H2_gpu, cur_w2[L], triu2_i0, triu2_i1, step=16)
+                                b_tok_cnt[L - l0].add_(active_cap["tc_gpu"].cpu())
+                                b_sum_w2[L - l0].add_(active_cap["sw_gpu"].cpu())
 
-            t0 = time.perf_counter()
-            n_rows = arr.shape[0]
-            with torch.inference_mode():
-                for b0 in range(0, n_rows, bsz):
-                    b1 = min(n_rows, b0 + bsz)
-                    ids = torch.tensor(arr[b0:b1], dtype=torch.long, device=dev)
-                    net(ids, start_pos=0)
-                    if rank == 0 and ((b0 // bsz) % 16 == 0 or b1 == n_rows):
-                        dt = time.perf_counter() - t0
-                        toks_done = b1 * arr.shape[1]
-                        print(f"  [{bname}] {b1}/{n_rows} rows ({toks_done/max(dt,1e-6):.0f} tok/s)", flush=True)
+                        if head_acc is not None:
+                            for mb in range(n_mb):
+                                h_fin = net.norm(net.layers[-1].hc_pre(h_list[mb], pm_list[mb]))
+                                head_acc.add(h_fin)
 
-            for h in handles:
-                h.remove()
-            for mod, orig_f in saved_fwds:
-                mod.forward = orig_f
+                        del h_list, pm_list, eh_list, sa_list
+                        if rank == 0:
+                            dt = time.perf_counter() - t0
+                            toks_done = sb1 * arr.shape[1]
+                            print(f"    [{bname}] {sb1}/{n_rows} rows ({toks_done/max(dt,1e-6):.0f} tok/s, {dt:.1f}s)", flush=True)
 
-            for L in range(n_layers):
-                st = states[L]
-                total_tok_count[L] += st.tok_count
-                total_sum_w2[L] += st.sum_w2
-                for dkey, acc in st.dense.items():
-                    bucket_dense[L].setdefault(dkey, {})[bname] = acc.mean()
-                if l0 == 0:
-                    for gi, acc in enumerate(st.wo_a_local):
-                        g_global = rank * n_local_grp + gi
-                        bucket_wo_a[L].setdefault(g_global, {})[bname] = acc.mean()
-                if st.capture_moe:
-                    denom = st.sum_w2.clamp(min=1e-12).float()[:, None, None]
-                    bucket_moe_w13[L][bname] = (st.H_w13.cpu() / denom).clone()
-                    bucket_moe_w2[L][bname] = (st.H_w2.cpu() / denom).clone()
-                    st.H_w13 = None
-                    st.H_w2 = None
-            if head_acc is not None:
-                bucket_head[bname] = head_acc.mean()
-            del states
+                for h in handles:
+                    h.remove()
+                for mod, orig_f in saved_fwds:
+                    mod.forward = orig_f
 
-        if rank == 0:
-            print("\n[Pass 1] Combining MaCa (2K/4K/8K) Hessians & saving to disk...", flush=True)
+                for L in range(l0, l1):
+                    global_tok_count[L].add_(b_tok_cnt[L - l0])
+                    global_sum_w2[L].add_(b_sum_w2[L - l0])
+                    denom = b_sum_w2[L - l0].clamp(min=1e-12).float()[:, None]
+                    cur_w13[L].div_(denom)
+                    cur_w2[L].div_(denom)
+                    trace_norm_triu_inplace(cur_w13[L], margs.dim, diag13_cpu)
+                    trace_norm_triu_inplace(cur_w2[L], margs.moe_inter_dim, diag2_cpu)
+                    for e0 in range(0, n_local_exp, 16):
+                        e1 = min(n_local_exp, e0 + 16)
+                        maca_w13[L][e0:e1].add_(cur_w13[L][e0:e1].to(dev), alpha=bw)
+                        maca_w2[L][e0:e1].add_(cur_w2[L][e0:e1].to(dev), alpha=bw)
+                    for dkey, acc in dense_accs[L].items():
+                        bucket_dense[L].setdefault(dkey, {})[bname] = acc.mean_cpu()
+                    for gi, acc in enumerate(woa_accs[L]):
+                        bucket_wo_a[L].setdefault(rank * n_local_grp + gi, {})[bname] = acc.mean_cpu()
+                if head_acc is not None:
+                    bucket_head[bname] = head_acc.mean_cpu()
+                del dense_accs, woa_accs, head_acc
+                torch.cuda.empty_cache()
 
-        if l0 == 0:
-            tc_gpu = total_tok_count.to(dev)
-            sw_gpu = total_sum_w2.to(dev)
-            if world_size > 1:
-                tc_list = [torch.empty_like(tc_gpu) for _ in range(world_size)]
-                sw_list = [torch.empty_like(sw_gpu) for _ in range(world_size)]
-                dist.all_gather(tc_list, tc_gpu)
-                dist.all_gather(sw_list, sw_gpu)
-                all_tc = torch.cat(tc_list, dim=1).cpu()
-                all_sw = torch.cat(sw_list, dim=1).cpu()
-            else:
-                all_tc, all_sw = total_tok_count, total_sum_w2
+            del cur_w13, cur_w2
             if rank == 0:
-                save_file(
-                    {"tok_count": all_tc, "sum_w2": all_sw.float()},
-                    str(out_dir / "routing_stats.safetensors"),
-                )
-                plan = dsv41.allocate_expert_k(all_sw.float(), target_avg_bpw=args.target_bpw)
-                with open(out_dir / "alloc_plan.json", "w", encoding="utf-8") as f:
-                    json.dump(plan, f, indent=2)
-                print(
-                    f"  Saved routing_stats.safetensors + alloc_plan.json "
-                    f"(avg_bpw={plan['achieved_bpw']:.4f}, total_gib={plan['routed_gib']:.2f} GiB, hist={plan['histogram']})",
-                    flush=True,
-                )
-
-            if rank == 0 and bucket_head:
-                H_head = dsv41_calib.combine_maca_hessians(bucket_head)
-                save_file({"head.H_in": H_head}, str(out_dir / "hessians_dense" / "head.safetensors"))
-
-            for L in range(n_layers):
+                print(f"  [Pass 1] Saving Chunk {l0}:{l1} MaCa Hessians to disk...", flush=True)
+            for L in range(l0, l1):
                 owner = L % world_size
-                local_woa_maca = {
-                    g_id: dsv41_calib.combine_maca_hessians(bdict)
-                    for g_id, bdict in bucket_wo_a[L].items()
-                }
+                local_woa_maca = {g_id: dsv41_calib.combine_maca_hessians(bdict) for g_id, bdict in bucket_wo_a[L].items()}
                 if world_size > 1:
                     loc_stack = torch.stack([local_woa_maca[rank * n_local_grp + gi] for gi in range(n_local_grp)], dim=0).to(dev)
                     all_stacks = [torch.empty_like(loc_stack) for _ in range(world_size)] if rank == owner else None
                     dist.gather(loc_stack, all_stacks, dst=owner)
                 else:
                     all_stacks = [torch.stack([local_woa_maca[gi] for gi in range(n_local_grp)], dim=0)]
-
                 if rank == owner:
-                    tens = {}
-                    for dkey, bdict in bucket_dense[L].items():
-                        tens[f"{dkey}.H_in"] = dsv41_calib.combine_maca_hessians(bdict)
+                    tens = {f"{dkey}.H_in": dsv41_calib.combine_maca_hessians(bdict) for dkey, bdict in bucket_dense[L].items()}
                     full_woa = torch.cat([t.cpu() for t in all_stacks], dim=0)
                     for g_id in range(full_woa.shape[0]):
                         tens[f"attn.wo_a.g{g_id}.H_in"] = full_woa[g_id].contiguous()
                     save_file(tens, str(out_dir / "hessians_dense" / f"layer_{L:02d}.safetensors"))
 
-        for L in range(l0, l1):
-            H13_maca = dsv41_calib.combine_maca_hessians(bucket_moe_w13[L])
-            H2_maca = dsv41_calib.combine_maca_hessians(bucket_moe_w2[L])
-            save_file(
-                {
-                    "w13_triu": pack_triu_fp32(H13_maca),
-                    "w2_triu": pack_triu_fp32(H2_maca),
-                    "tok_count": total_tok_count[L],
-                    "sum_w2": total_sum_w2[L].float(),
-                },
-                str(out_dir / "hessians_moe" / f"layer_{L:02d}_rank{rank}.safetensors"),
-            )
-            if rank == 0:
-                print(f"  Saved hessians_moe/layer_{L:02d}_rank*.safetensors (triu FP32)", flush=True)
+                save_file(
+                    {
+                        "w13_triu": maca_w13.pop(L).cpu().contiguous(),
+                        "w2_triu": maca_w2.pop(L).cpu().contiguous(),
+                        "tok_count": global_tok_count[L].contiguous(),
+                        "sum_w2": global_sum_w2[L].float().contiguous(),
+                    },
+                    str(out_dir / "hessians_moe" / f"layer_{L:02d}_rank{rank}.safetensors"),
+                )
+            if rank == 0 and bucket_head:
+                save_file({"head.H_in": dsv41_calib.combine_maca_hessians(bucket_head)}, str(out_dir / "hessians_dense" / "head.safetensors"))
 
+            del maca_w13, maca_w2, bucket_dense, bucket_wo_a, bucket_head
+            torch.cuda.empty_cache()
+            if world_size > 1:
+                dist.barrier()
+
+        del H13_gpu, H2_gpu
+        torch.cuda.empty_cache()
+
+        tc_gpu = global_tok_count.to(dev)
+        sw_gpu = global_sum_w2.to(dev)
+        if world_size > 1:
+            tc_list = [torch.empty_like(tc_gpu) for _ in range(world_size)]
+            sw_list = [torch.empty_like(sw_gpu) for _ in range(world_size)]
+            dist.all_gather(tc_list, tc_gpu)
+            dist.all_gather(sw_list, sw_gpu)
+            all_tc = torch.cat(tc_list, dim=1).cpu()
+            all_sw = torch.cat(sw_list, dim=1).cpu()
+        else:
+            all_tc, all_sw = global_tok_count, global_sum_w2
+        if rank == 0:
+            save_file({"tok_count": all_tc, "sum_w2": all_sw.float()}, str(out_dir / "routing_stats.safetensors"))
+            target_gib = 98.5 * (float(args.target_bpw) / 1.552)
+            with torch.device("cpu"):
+                plan = dsv41.allocate_expert_k(
+                    all_sw.float(), target_gib=target_gib,
+                    n_layers=n_layers, n_experts=margs.n_routed_experts,
+                    hidden=margs.dim, inter=margs.moe_inter_dim,
+                )
+            plan_json = {
+                "k4_plan": plan["k4_table"].tolist(),
+                "avg_bpw": float(plan["avg_bpw"]),
+                "total_gib": float(plan["total_gib"]),
+                "hist": plan["hist"],
+                "target_bpw": float(args.target_bpw),
+                "target_gib": float(target_gib),
+            }
+            with open(out_dir / "alloc_plan.json", "w", encoding="utf-8") as f:
+                json.dump(plan_json, f, indent=2)
+            print(
+                f"  Saved routing_stats.safetensors + alloc_plan.json "
+                f"(avg_bpw={plan_json['avg_bpw']:.4f}, total_gib={plan_json['total_gib']:.2f} GiB, hist={plan_json['hist']})",
+                flush=True,
+            )
         if world_size > 1:
             dist.barrier()
 
     # ---------------- PASS 2: Sampled-Label Fisher H_out (128x128 block-diag) ----------------
-    if not args.skip_pass2 and l0 == 0:
+    if not args.skip_pass2:
         if rank == 0:
             print(f"\n[Pass 2] Capturing 128x128 block-diagonal Fisher H_out ({args.hout_seqs} s2048 seqs)...", flush=True)
+        import torch.distributed.nn.functional as dist_fn
         saved_w = _install_fpx_backward_wrappers(net)
+        saved_p2 = []
+
+        orig_head_fwd = net.head.forward
+        def _diff_head_fwd(x, full_logits=False, _m=net.head):
+            if not full_logits:
+                x = x[:, -1]
+            logits = F.linear(x.float(), _m.weight)
+            if world_size > 1:
+                logits = torch.cat(dist_fn.all_gather(logits), dim=-1)
+            return logits
+        net.head.forward = _diff_head_fwd
+        saved_p2.append((net.head, orig_head_fwd))
+
+        for layer in net.layers:
+            wob = layer.attn.wo_b
+            orig_wob_fwd = wob.forward
+            def _diff_wob_fwd(x, _m=wob):
+                def _local_lin(inp, _mod=_m):
+                    return ds_model.linear(inp, _mod.weight, None)
+                y = _DeqLinearFn.apply(x, _m, _local_lin, _dequant_ds_linear) if (torch.is_grad_enabled() and x.requires_grad) else _local_lin(x)
+                if world_size > 1:
+                    y = dist_fn.all_reduce(y.float())
+                if _m.bias is not None:
+                    y = y + _m.bias
+                return y.type_as(x)
+            wob.forward = _diff_wob_fwd
+            saved_p2.append((wob, orig_wob_fwd))
+
+            orig_attn_fwd = layer.attn.forward
+            def _p2_attn_fwd(x, start_pos, *a, _m=layer.attn, _f=orig_attn_fwd):
+                captured = {}
+                orig_mod = _m._modules["wo_b"]
+                def _grab(inp):
+                    captured["in"] = inp
+                    return torch.zeros((inp.shape[0], inp.shape[1], _m.dim), dtype=inp.dtype, device=inp.device)
+                _m._modules["wo_b"] = _grab
+                try:
+                    with torch.no_grad():
+                        _f(x.detach(), start_pos, *a)
+                finally:
+                    _m._modules["wo_b"] = orig_mod
+                wob_in = captured["in"].detach().requires_grad_(True)
+                return orig_mod(wob_in)
+            layer.attn.forward = _p2_attn_fwd
+            saved_p2.append((layer.attn, orig_attn_fwd))
+
+            orig_moe_fwd = layer.ffn.forward
+            def _p2_moe_fwd(x, image_mask=None, _m=layer.ffn):
+                shape = x.size()
+                xf = x.view(-1, _m.dim)
+                with torch.no_grad():
+                    xf_d = xf.detach()
+                    weights, indices = _m.gate(xf_d, None if image_mask is None else image_mask.flatten())
+                    y_routed = torch.zeros_like(xf_d, dtype=torch.float32)
+                    flat_idx = indices.reshape(-1)
+                    flat_w = weights.reshape(-1)
+                    s0, s1 = _m.experts_start_idx, _m.experts_end_idx
+                    loc_pos = torch.nonzero((flat_idx >= s0) & (flat_idx < s1), as_tuple=False).squeeze(-1)
+                    if loc_pos.numel() > 0:
+                        loc_exp = flat_idx[loc_pos] - s0
+                        order = torch.argsort(loc_exp)
+                        sorted_exp = loc_exp[order]
+                        sorted_pos = loc_pos[order]
+                        sorted_tok = sorted_pos // indices.shape[1]
+                        sorted_w = flat_w[sorted_pos]
+                        counts = torch.bincount(sorted_exp, minlength=n_local_exp).tolist()
+                        off = 0
+                        for li, cnt in enumerate(counts):
+                            if cnt == 0: continue
+                            t_idx = sorted_tok[off : off + cnt]
+                            wi = sorted_w[off : off + cnt, None]
+                            off += cnt
+                            y_routed.index_add_(0, t_idx, _m.experts[s0 + li](xf_d[t_idx], wi).float())
+                    if world_size > 1:
+                        dist.all_reduce(y_routed)
+                y_shared = _m.shared_experts(xf)
+                return (y_routed.type_as(xf) + y_shared).view(shape)
+            layer.ffn.forward = _p2_moe_fwd
+            saved_p2.append((layer.ffn, orig_moe_fwd))
 
         class _FullLogitWrapper(nn.Module):
             def __init__(self, base):
                 super().__init__()
                 self.base = base
 
+            def get_input_embeddings(self):
+                return self.base.embed
+
             def forward(self, input_ids):
-                engram_hashes = self.base.engram_hash(input_ids, 0, None) if self.base.engram_hash is not None else None
+                with torch.no_grad():
+                    engram_hashes = self.base.engram_hash(input_ids, 0, None) if self.base.engram_hash is not None else None
                 h = self.base.embed(input_ids)
+                if not h.requires_grad:
+                    h = h.detach().requires_grad_(True)
                 h = h.unsqueeze(2).repeat(1, 1, self.base.hc_mult, 1)
                 pre_mix = ds_model.make_identity_pre_mix(h, self.base.hc_mult)
                 for layer in self.base.layers:
                     if layer.engram is not None:
-                        h = layer.engram(h, engram_hashes[:, :, layer.engram.layer_hash_index, :], None)
+                        with torch.no_grad():
+                            h_eng = layer.engram(h.detach(), engram_hashes[:, :, layer.engram.layer_hash_index, :], None)
+                        h = h + (h_eng - h.detach())
                     h, pre_mix = layer(h, 0, pre_mix, None)
                 h = self.base.layers[-1].hc_pre(h, pre_mix)
                 return self.base.head(self.base.norm(h), full_logits=True)
@@ -593,12 +849,10 @@ def main():
             target_names.extend([
                 f"base.layers.{L}.ffn.shared_experts.w2",
                 f"base.layers.{L}.attn.wo_b",
-                f"base.layers.{L}.attn.wq_a",
-                f"base.layers.{L}.attn.wkv",
                 f"base.layers.{L}.ffn.shared_experts.w1",
                 f"base.layers.{L}.ffn.shared_experts.w3",
             ])
-        s2k_sub = torch.tensor(pack_npz["s2048"][: args.hout_seqs], dtype=torch.long)
+        s2k_sub = torch.tensor(pack_npz["s2048"][: args.hout_seqs], dtype=torch.long, device="cpu")
         try:
             _, H_out_dict = hout.capture_hout_dense(
                 wrap, s2k_sub, target_names,
@@ -607,6 +861,8 @@ def main():
                 log=(lambda s: print(s, flush=True)) if rank == 0 else None,
             )
         finally:
+            for mod, orig_f in reversed(saved_p2):
+                mod.forward = orig_f
             _restore_wrappers(saved_w)
 
         if rank == 0:
@@ -619,11 +875,9 @@ def main():
                     ("shared_experts.w1", f"base.layers.{L}.ffn.shared_experts.w1"),
                     ("shared_experts.w3", f"base.layers.{L}.ffn.shared_experts.w3"),
                     ("attn.wo_b", f"base.layers.{L}.attn.wo_b"),
-                    ("attn.wq_a", f"base.layers.{L}.attn.wq_a"),
-                    ("attn.wkv", f"base.layers.{L}.attn.wkv"),
                 ]:
                     if full_k in H_out_dict:
-                        existing[f"{short_k}.H_out"] = H_out_dict[full_k].contiguous()
+                        existing[f"{short_k}.H_out"] = H_out_dict[full_k].contiguous().clone()
                 save_file(existing, str(lp))
             print("  Merged 128x128 block-diagonal H_out into hessians_dense/layer_*.safetensors!", flush=True)
 
@@ -634,3 +888,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -45,7 +45,7 @@ def _set_submodule(root, name, mod):
     setattr(parent, parts[-1], mod)
 
 
-def _unpack_codebook_matrix(qweight, device, dtype):
+def _unpack_codebook_matrix(qweight, device, dtype, generator="rdna24"):
     """Decode frozen unit-scale trellis codebook matrix R_cb [m, n] from HTR-W1 qweight."""
     mt, nt, W = qweight.shape
     if W % 2 != 0 or (W // 2) not in wire.K4_SCHED:
@@ -53,7 +53,7 @@ def _unpack_codebook_matrix(qweight, device, dtype):
     k4 = W // 2
     qw = qweight.to(device)
     st = wire.unpack_states_k4(qw.reshape(-1, W), k4)
-    cb = wire.codebook_f32(device)
+    cb = wire.codebook_f32(device, generator=generator)
     R_cb = cb[st].reshape(mt, nt, 16, 16).permute(0, 2, 1, 3).reshape(mt * 16, nt * 16).contiguous()
     return R_cb.to(dtype)
 

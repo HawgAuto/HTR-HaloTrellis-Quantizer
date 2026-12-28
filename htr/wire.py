@@ -5,6 +5,9 @@ import torch
 L = 16
 S = 1 << L
 GEN_A, GEN_B = 0xDF6ADF, 0x34983
+# Ungerboeck-tuned RDNA 3.5 generator (rdna24u): h = s*A + B; h += h << 20 (1x v_mad_u32_u24 + 1x v_lshl_add_u32, +0 VGPRs)
+GEN_RDNA24U_A, GEN_RDNA24U_B, GEN_RDNA24U_SH = 0xEA4397, 0x6AFD260B, 20
+VALID_GENERATORS = ("rdna24", "rdna24u")
 
 # HTR-W1.1 periodic 4-step bit-shift schedules keyed by k4 = round(4 * K_avg).
 # Integer rates K in 2..8 produce bit-identical streams to HTR-W1 v1.
@@ -67,26 +70,32 @@ def step_schedule(K, T=256):
     return tuple(sched[t & 3] for t in range(T))
 
 
-def gen_values(states):
+def gen_values(states, generator="rdna24"):
     """Integer codebook value v(s) in [-510, 510] for int64 states (any shape)."""
-    x = (states.long() * GEN_A + GEN_B) & 0xFFFFFFFF
+    if generator == "rdna24":
+        x = (states.long() * GEN_A + GEN_B) & 0xFFFFFFFF
+    elif generator == "rdna24u":
+        x = (states.long() * GEN_RDNA24U_A + GEN_RDNA24U_B) & 0xFFFFFFFF
+        x = (x + ((x << GEN_RDNA24U_SH) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    else:
+        raise ValueError(f"unsupported generator={generator!r}; expected one of {VALID_GENERATORS}")
     return ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + ((x >> 24) & 0xFF)) - 510
 
 
 _CB = {}
 
 
-def codebook_f32(device="cpu"):
-    """cb[s] exactly as the E08/E09 encoder (htrq.codebook('rdna24')): float32(v / rms64)."""
-    key = str(device)
+def codebook_f32(device="cpu", generator="rdna24"):
+    """cb[s] unit-RMS codebook for 'rdna24' (HTR-W1 default) or 'rdna24u' (Ungerboeck HTR-W1.1): float32(v / rms64)."""
+    key = (str(device), str(generator))
     if key not in _CB:
-        v = gen_values(torch.arange(S, dtype=torch.int64)).double()
+        v = gen_values(torch.arange(S, dtype=torch.int64), generator=generator).double()
         _CB[key] = (v / v.pow(2).mean().sqrt()).float().to(device)
     return _CB[key]
 
 
-def cbscale():
-    v = gen_values(torch.arange(S, dtype=torch.int64)).double()
+def cbscale(generator="rdna24"):
+    v = gen_values(torch.arange(S, dtype=torch.int64), generator=generator).double()
     return float(1.0 / v.pow(2).mean().sqrt())
 
 
@@ -186,20 +195,20 @@ def blk_had_cols_T(W, bs=128):
     return (W.reshape(m, n // bs, bs) @ hadamard(bs, W.device)).reshape(m, n)
 
 
-def dequant_Q(qweight, scales):
+def dequant_Q(qweight, scales, generator="rdna24"):
     """Rotated-domain Q [m, n] float32 (reference; supports integer & fractional HTR-W1.1)."""
     mt, nt, W = qweight.shape
     assert W % 2 == 0 and (W // 2) in K4_SCHED, f"invalid qweight tile width W={W}"
     k4 = W // 2
     st = unpack_states_k4(qweight.reshape(-1, W), k4)                       # [mt*nt, 256]
-    cb = codebook_f32(qweight.device)
+    cb = codebook_f32(qweight.device, generator=generator)
     R = cb[st].reshape(mt, nt, 16, 16).permute(0, 2, 1, 3).reshape(mt * 16, nt * 16)
     return R * scales.float()[:, None]
 
 
-def dequant(qweight, scales, su8, sv8):
+def dequant(qweight, scales, su8, sv8, generator="rdna24"):
     """Original-basis W [m, n] float32 (same op order as htrq.rht_inverse)."""
-    Q = dequant_Q(qweight, scales)
+    Q = dequant_Q(qweight, scales, generator=generator)
     m, n = Q.shape
     su = unpack_signs(su8, n).to(Q.device)
     sv = unpack_signs(sv8, m).to(Q.device)
@@ -256,9 +265,9 @@ def slice_moe_expert_qweight(qweight_pool, meta, expert_id, mt, nt):
     return qweight_pool[off : off + nwords].view(mt, nt, W)
 
 
-def dequant_moe_expert(qweight_pool, meta, scales, su8, sv8, expert_id, m, n):
+def dequant_moe_expert(qweight_pool, meta, scales, su8, sv8, expert_id, m, n, generator="rdna24"):
     """Reference dequantization of one expert from a variable-K HTR-W1.1-MoE pool."""
     _, _, _, flags = parse_moe_meta(meta[expert_id])
     qw = slice_moe_expert_qweight(qweight_pool, meta, expert_id, m // 16, n // 16)
     su_e = su8 if (flags & FLAG_SHARED_LAYER_SU) or su8.ndim == 1 else su8[expert_id]
-    return dequant(qw, scales[expert_id], su_e, sv8[expert_id])
+    return dequant(qw, scales[expert_id], su_e, sv8[expert_id], generator=generator)

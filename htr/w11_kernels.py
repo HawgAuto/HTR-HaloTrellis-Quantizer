@@ -49,15 +49,23 @@ def _build_and_load():
     return _MOD
 
 
-def decode_raw_w11(qw, K):
+def _use_u(generator: str) -> bool:
+    if generator == "rdna24":
+        return False
+    if generator == "rdna24u":
+        return True
+    raise ValueError(f"unsupported generator={generator!r}; expected one of {wire.VALID_GENERATORS}")
+
+
+def decode_raw_w11(qw, K, generator="rdna24"):
     k4 = wire.resolve_k4(K)
-    return _build_and_load().decode_raw_w11(qw, k4)
+    return _build_and_load().decode_raw_w11(qw, k4, _use_u(generator))
 
 
-def gemv_w11_m1(qw, scales, xt, K):
+def gemv_w11_m1(qw, scales, xt, K, generator="rdna24"):
     k4 = wire.resolve_k4(K)
-    return _build_and_load().gemv_w11_m1(qw, scales, xt, k4)
+    return _build_and_load().gemv_w11_m1(qw, scales, xt, k4, _use_u(generator))
 
 
-def moe_gemv_mixed_w11(pool, meta, scales, xt, topk_ids, m, n):
-    return _build_and_load().moe_gemv_mixed_w11(pool, meta, scales, xt, topk_ids, int(m), int(n))
+def moe_gemv_mixed_w11(pool, meta, scales, xt, topk_ids, m, n, generator="rdna24"):
+    return _build_and_load().moe_gemv_mixed_w11(pool, meta, scales, xt, topk_ids, int(m), int(n), _use_u(generator))

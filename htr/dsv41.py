@@ -334,6 +334,7 @@ def encode_dsv41_moe_layer(
     k4_row,
     layer_id,
     *,
+    k4_row_w2=None,
     H_out_w2=None,
     shared_layer_su=True,
     seam="qtip",
@@ -342,6 +343,7 @@ def encode_dsv41_moe_layer(
     damp=0.01,
     seed_base=100003,
     device="cuda",
+    generator="rdna24",
 ):
     """Encode a DeepSeek-V4.1 MoE layer (E experts, variable per-expert k4) into HTR-W1.1-MoE pools.
 
@@ -361,7 +363,15 @@ def encode_dsv41_moe_layer(
     w13_scales, w2_scales = [], []
     w13_sus, w13_svs, w2_sus, w2_svs = [], [], [], []
     k4_ints = [int(v) for v in k4_row]
+    k4_w2_ints = k4_ints if k4_row_w2 is None else [int(v) for v in k4_row_w2]
+    assert len(k4_w2_ints) == E
     w13_flags = [wire.FLAG_SHARED_LAYER_SU if shared_layer_su else 0] * E
+
+    import time as _time
+    _t_moe = _time.perf_counter()
+    ho2 = hout.to_block_diag_128(H_out_w2).to(device=device, dtype=torch.float32) if H_out_w2 is not None else None
+    h13_is_shared = isinstance(H_w13, torch.Tensor) and H_w13.ndim == 2
+    h2_is_shared = isinstance(H_w2, torch.Tensor) and H_w2.ndim == 2
 
     def _to_f32(t):
         if isinstance(t, tuple):
@@ -371,11 +381,12 @@ def encode_dsv41_moe_layer(
     for e in range(E):
         k4 = k4_ints[e]
         K_rate = k4 / 4.0
+        K_rate_w2 = k4_w2_ints[e] / 4.0
         w1 = _to_f32(experts[e]["w1"])
         w3 = _to_f32(experts[e]["w3"])
         w2 = _to_f32(experts[e]["w2"])
-        Hw13 = (H_w13 if H_w13.ndim == 2 else H_w13[e]).to(device=device, dtype=torch.float32)
-        Hw2 = (H_w2 if H_w2.ndim == 2 else H_w2[e]).to(device=device, dtype=torch.float32)
+        Hw13 = (H_w13 if h13_is_shared else H_w13[e]).to(device=device, dtype=torch.float32)
+        Hw2 = (H_w2 if h2_is_shared else H_w2[e]).to(device=device, dtype=torch.float32)
 
         # Fused w1 + w3 share input su (optionally layer-wide!) and matched k4
         w13 = torch.cat([w1, w3], dim=0).contiguous()
@@ -389,12 +400,12 @@ def encode_dsv41_moe_layer(
             seam=seam,
             scale_refit=scale_refit,
             intra_block_curv=intra_block_curv,
+            generator=generator,
         )[0]
-        if H_out_w2 is not None:
-            ho2 = hout.to_block_diag_128(H_out_w2).to(device=device, dtype=torch.float32)
+        if ho2 is not None:
             out2 = twosided.encode_twosided_group(
                 [dict(W=w2, H=Hw2, H_out=ho2)],
-                K=K_rate,
+                K=K_rate_w2,
                 seed=seed_base + 10007 * int(layer_id) + 37 * e + 19,
                 shared_su=False,
                 damp_in=damp,
@@ -402,27 +413,33 @@ def encode_dsv41_moe_layer(
                 seam=seam,
                 scale_refit=scale_refit,
                 curv2d=intra_block_curv,
+                generator=generator,
             )[0]
         else:
             out2 = encode.encode_group(
                 [dict(W=w2, H=Hw2)],
-                K=K_rate,
+                K=K_rate_w2,
                 seed=seed_base + 10007 * int(layer_id) + 37 * e + 19,
                 shared_su=False,
                 damp=damp,
                 seam=seam,
                 scale_refit=scale_refit,
                 intra_block_curv=intra_block_curv,
+                generator=generator,
             )[0]
-        w13_qws.append(out13["qweight"])
-        w13_scales.append(out13["scales"])
-        w13_sus.append(out13["su"])
-        w13_svs.append(out13["sv"])
+        w13_qws.append(out13["qweight"].cpu())
+        w13_scales.append(out13["scales"].cpu())
+        w13_sus.append(out13["su"].cpu())
+        w13_svs.append(out13["sv"].cpu())
 
-        w2_qws.append(out2["qweight"])
-        w2_scales.append(out2["scales"])
-        w2_sus.append(out2["su"])
-        w2_svs.append(out2["sv"])
+        w2_qws.append(out2["qweight"].cpu())
+        w2_scales.append(out2["scales"].cpu())
+        w2_sus.append(out2["su"].cpu())
+        w2_svs.append(out2["sv"].cpu())
+        if E >= 64 and ((e + 1) % 64 == 0 or e + 1 == E):
+            dt = _time.perf_counter() - _t_moe
+            eta = dt / (e + 1) * (E - e - 1)
+            print(f"  [L{int(layer_id):02d} MoE] {e+1:3d}/{E} experts ({dt/(e+1):.2f}s/exp, elapsed {dt/60:.1f}m, ETA {eta/60:.1f}m)", flush=True)
 
     if shared_layer_su:
         for e in range(1, E):
@@ -432,7 +449,7 @@ def encode_dsv41_moe_layer(
         w13_su_out = torch.stack(w13_sus, dim=0)
 
     w13_pool, w13_meta = wire.pack_moe_pool(w13_qws, k4_ints, flags_list=w13_flags)
-    w2_pool, w2_meta = wire.pack_moe_pool(w2_qws, k4_ints)
+    w2_pool, w2_meta = wire.pack_moe_pool(w2_qws, k4_w2_ints)
 
     return dict(
         w13_qweight_pool=w13_pool,

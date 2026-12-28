@@ -235,6 +235,7 @@ def encode_twosided_group(
     refit_row_batch=128,
     seam="qtip",
     curv2d=True,
+    generator="rdna24",
 ):
     """Encode jobs sharing input width n using two-sided Kronecker-Fisher wavefront BlockLDLQ.
 
@@ -258,7 +259,7 @@ def encode_twosided_group(
     assert n % 128 == 0, f"n must be multiple of 128, got {n}"
     C = n // 16
     dev = jobs[0]["W"].device
-    cb = wire.codebook_f32(dev)
+    cb = wire.codebook_f32(dev, generator=generator)
     eye16 = torch.eye(16, device=dev, dtype=torch.float32)
 
     P = []
@@ -462,6 +463,6 @@ def encode_twosided_group(
 
         P.clear()
         for i, jb in enumerate(jobs):
-            outs[i] = refit_packed(jb["W"], jb["H"], outs[i], damp=damp_in, row_batch=refit_row_batch)
+            outs[i] = refit_packed(jb["W"], jb["H"], outs[i], damp=damp_in, row_batch=refit_row_batch, generator=generator)
 
     return outs

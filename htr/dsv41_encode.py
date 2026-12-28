@@ -24,6 +24,12 @@ from safetensors.torch import load_file, save_file
 from . import dsv41, dsv41_calib, encode, hout, kl_refit, twosided, vit_v2, wire
 
 
+def _atomic_save(tensors, path):
+    tmp = path + ".tmp"
+    save_file(tensors, tmp)
+    os.replace(tmp, path)
+
+
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -40,7 +46,7 @@ def _unpack_triu_fp32(packed: torch.Tensor, d: int) -> torch.Tensor:
     return out
 
 
-def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
+def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda", generator="rdna24"):
     """Encode one dense/shared/head module in HTR-W1.1 (two-sided Kronecker-Fisher when H_out given; scale_refit=False)."""
     encode.VITERBI = vit_v2.viterbi_auto
     Wf = W.to(device=device, dtype=torch.float32)
@@ -57,6 +63,7 @@ def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_blo
             seam=seam,
             scale_refit=False,  # CRITICAL HTR invariant: dense/trunk/shared/head keep scale_refit OFF!
             curv2d=intra_block_curv,
+            generator=generator,
         )[0]
     else:
         out = encode.encode_group(
@@ -68,6 +75,7 @@ def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_blo
             seam=seam,
             scale_refit=False,  # CRITICAL HTR invariant: dense/trunk/shared/head keep scale_refit OFF!
             intra_block_curv=intra_block_curv,
+            generator=generator,
         )[0]
     return dict(
         qweight=out["qweight"].cpu(),
@@ -78,7 +86,7 @@ def encode_dense_module_w11(W, H, K, seed, *, H_out=None, seam="qtip", intra_blo
 
 
 def encode_wo_a_grouped_w11(wo_a_W, wo_a_Hs, K=4, seed_base=50000, *, wo_a_H_outs=None,
-                            o_groups=dsv41.DSV41_O_GROUPS, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda"):
+                            o_groups=dsv41.DSV41_O_GROUPS, seam="qtip", intra_block_curv=True, damp=0.01, device="cuda", generator="rdna24"):
     """Encode block-diagonal Attention wo_a as `o_groups` independent HTR-W1.1 matrices (never crossing groups)."""
     groups = dsv41.split_wo_a_groups(wo_a_W, o_groups=o_groups)
     tensors = {}
@@ -86,15 +94,60 @@ def encode_wo_a_grouped_w11(wo_a_W, wo_a_Hs, K=4, seed_base=50000, *, wo_a_H_out
         H_out_g = None if wo_a_H_outs is None else wo_a_H_outs[gi]
         res = encode_dense_module_w11(
             Wg, Hg, K=K, seed=seed_base + 97 * gi, H_out=H_out_g,
-            seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
+            seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
         )
         for k, v in res.items():
             tensors[f"wo_a.g{gi}.htr_{k}"] = v
     return tensors
 
 
+class _LazyRankMoeHessian:
+    """Rank-buffered streaming unpacker for EP-sharded upper-tri MoE Hessians (~5 GB peak RAM vs 97 GB eager)."""
+
+    def __init__(self, files, counts, tensor_key, d, w_sum, H_fallback):
+        self.files = list(files)
+        self.counts = list(counts)
+        self.offsets = [0]
+        for c in counts:
+            self.offsets.append(self.offsets[-1] + c)
+        self.tensor_key = tensor_key
+        self.d = int(d)
+        self.w_sum = w_sum
+        self.H_fallback = H_fallback.float().contiguous()
+        self._triu_idx = torch.triu_indices(self.d, self.d)
+        self._cached_rank = -1
+        self._cached_triu = None
+
+    def _load_rank(self, r):
+        if self._cached_rank == r:
+            return self._cached_triu
+        self._cached_triu = None
+        from safetensors import safe_open
+        with safe_open(self.files[r], framework="pt") as f:
+            self._cached_triu = f.get_tensor(self.tensor_key)
+        self._cached_rank = r
+        return self._cached_triu
+
+    def __getitem__(self, e: int) -> torch.Tensor:
+        r = 0
+        while r + 1 < len(self.files) and e >= self.offsets[r + 1]:
+            r += 1
+        local_e = e - self.offsets[r]
+        ne = float(self.w_sum[e].item())
+        gamma = max(0.05, 256.0 / (ne + 256.0))
+        if ne > 0.0:
+            triu = self._load_rank(r)[local_e].float()
+            H = torch.zeros((self.d, self.d), dtype=torch.float32)
+            H[self._triu_idx[0], self._triu_idx[1]] = triu
+            H[self._triu_idx[1], self._triu_idx[0]] = triu
+            H.mul_(1.0 - gamma).add_(self.H_fallback, alpha=gamma)
+        else:
+            H = self.H_fallback.clone()
+        return 0.5 * (H + H.T)
+
+
 def _load_layer_moe_hessians(hessians_dir, layer_id, H_shared_w13, hidden, inter, n_experts):
-    """Load & concatenate EP-sharded upper-tri MoE Hessians for layer_id and apply softp_sq_blend on w13."""
+    """Load EP-sharded upper-tri MoE Hessians lazily with exact softp_sq_blend (floor_alpha=0.05, n0=256.0)."""
     pattern = os.path.join(hessians_dir, "hessians_moe", f"layer_{layer_id:02d}_rank*.safetensors")
     files = sorted(glob.glob(pattern), key=lambda p: int(p.rsplit("rank", 1)[1].split(".")[0]))
     if not files:
@@ -103,34 +156,27 @@ def _load_layer_moe_hessians(hessians_dir, layer_id, H_shared_w13, hidden, inter
             torch.eye(hidden, dtype=torch.float32),
             torch.eye(inter, dtype=torch.float32),
         )
-    w13_list, w2_list, sw_list = [], [], []
+    from safetensors import safe_open
+    sw_list, counts = [], []
+    w2_global_triu = torch.zeros(inter * (inter + 1) // 2, dtype=torch.float64)
     for fp in files:
-        d = load_file(fp)
-        w13_list.append(_unpack_triu_fp32(d["w13_triu"], hidden))
-        w2_list.append(_unpack_triu_fp32(d["w2_triu"], inter))
-        sw_list.append(d["sum_w2"].float())
-    H_w13 = torch.cat(w13_list, dim=0)
-    H_w2 = torch.cat(w2_list, dim=0)
-    sum_w2 = torch.cat(sw_list, dim=0)
-    assert H_w13.shape[0] == n_experts, f"Expected {n_experts} experts in layer {layer_id}, got {H_w13.shape[0]}"
-    # Stabilize cold/rare tail experts via exact HTR v0.3.0/v4 softp_sq_blend (floor_alpha=0.05, n0=256.0)
-    w_sum = sum_w2.clamp(min=0.0)
+        with safe_open(fp, framework="pt") as f:
+            sw = f.get_tensor("sum_w2").float().clamp(min=0.0)
+            counts.append(int(sw.numel()))
+            sw_list.append(sw)
+            w2t = f.get_tensor("w2_triu").to(torch.float64)
+            w2_global_triu.add_(torch.matmul(sw.to(torch.float64), w2t))
+            del w2t
+    w_sum = torch.cat(sw_list, dim=0)
+    assert int(w_sum.numel()) == n_experts, f"Expected {n_experts} experts in layer {layer_id}, got {int(w_sum.numel())}"
     total_w = max(float(w_sum.sum().item()), 1e-12)
-    H2_global = (H_w2 * w_sum[:, None, None]).sum(dim=0) / total_w
+    H2_global = _unpack_triu_fp32((w2_global_triu / total_w).float(), inter)
     Hs = H_shared_w13.float()
     Hs = Hs * (float(hidden) / Hs.diagonal().sum().clamp(min=1e-12))
-    for e in range(n_experts):
-        ne = float(w_sum[e].item())
-        gamma = max(0.05, 256.0 / (ne + 256.0))
-        if ne > 0.0:
-            H_w13[e] = (1.0 - gamma) * H_w13[e] + gamma * Hs
-            H_w2[e] = (1.0 - gamma) * H_w2[e] + gamma * H2_global
-        else:
-            H_w13[e] = Hs
-            H_w2[e] = H2_global
-        H_w13[e] = 0.5 * (H_w13[e] + H_w13[e].T)
-        H_w2[e] = 0.5 * (H_w2[e] + H_w2[e].T)
-    return H_w13, H_w2
+    return (
+        _LazyRankMoeHessian(files, counts, "w13_triu", hidden, w_sum, Hs),
+        _LazyRankMoeHessian(files, counts, "w2_triu", inter, w_sum, H2_global),
+    )
 
 
 def encode_dsv41_layer(
@@ -147,13 +193,17 @@ def encode_dsv41_layer(
     intra_block_curv: bool = True,
     damp: float = 0.01,
     delete_layer_hessians: bool = False,
+    generator: str = "rdna24",
+    moe_only: bool = False,
+    k4_row_w2=None,
 ):
-    """Encode ONE full DeepSeek-V4.1-Flash-1214 backbone layer into dense/, shared_experts/, routed_moe/, unquantized/."""
+    """Encode ONE full DeepSeek-V4.1-Flash-1214 backbone layer (or routed_moe only when moe_only=True)."""
     dense_path = os.path.join(out_dir, "dense", f"layer_{layer_id:02d}.safetensors")
     sh_path = os.path.join(out_dir, "shared_experts", f"layer_{layer_id:02d}.safetensors")
     moe_path = os.path.join(out_dir, "routed_moe", f"layer_{layer_id:02d}.safetensors")
     unq_path = os.path.join(out_dir, "unquantized", f"layer_{layer_id:02d}.safetensors")
-    if resume and all(os.path.exists(p) for p in (dense_path, sh_path, moe_path, unq_path)):
+    req_paths = (moe_path,) if moe_only else (dense_path, sh_path, moe_path, unq_path)
+    if resume and all(os.path.exists(p) for p in req_paths):
         print(f"[Layer {layer_id:02d}] Already encoded (--resume), skipping.", flush=True)
         return
 
@@ -165,7 +215,11 @@ def encode_dsv41_layer(
             h_dense = dict(load_file(hd_path))
 
     def _get_h(key, d_in):
-        return h_dense.get(f"{key}.H_in", torch.eye(d_in, dtype=torch.float32))
+        h = h_dense.get(f"{key}.H_in", None)
+        if h is None:
+            return torch.eye(d_in, dtype=torch.float32)
+        h = h.float()
+        return 0.5 * (h + h.T)
 
     def _get_ho(key):
         return h_dense.get(f"{key}.H_out", None)
@@ -173,72 +227,74 @@ def encode_dsv41_layer(
     pfx = f"layers.{layer_id}"
     quantized_prefixes = set()
 
-    # 1. Dense trunk (locked K5/K4 split, scale_refit=False, twosided when H_out present)
-    dense_tensors = {}
-    for sub_name, h_key, K_rate, s_off in [
-        ("attn.wq_a", "attn.wq_a_wkv", dsv41.DSV41_BACKBONE_K["attn.wq_a"], 101),
-        ("attn.wq_b", "attn.wq_b",     dsv41.DSV41_BACKBONE_K["attn.wq_b"], 202),
-        ("attn.wkv",  "attn.wq_a_wkv", dsv41.DSV41_BACKBONE_K["attn.wkv"],  303),
-        ("attn.wo_b", "attn.wo_b",     dsv41.DSV41_BACKBONE_K["attn.wo_b"], 404),
-    ]:
-        full = f"{pfx}.{sub_name}"
-        W = rd.get_dense_weight(full)
-        res = encode_dense_module_w11(
-            W, _get_h(h_key, W.shape[1]), K=K_rate, seed=10000 + layer_id * 1000 + s_off,
-            H_out=_get_ho(sub_name), seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
+    if not moe_only:
+        # 1. Dense trunk (locked K5/K4 split, scale_refit=False, twosided when H_out present)
+        dense_tensors = {}
+        for sub_name, h_key, K_rate, s_off in [
+            ("attn.wq_a", "attn.wq_a_wkv", dsv41.DSV41_BACKBONE_K["attn.wq_a"], 101),
+            ("attn.wq_b", "attn.wq_b",     dsv41.DSV41_BACKBONE_K["attn.wq_b"], 202),
+            ("attn.wkv",  "attn.wq_a_wkv", dsv41.DSV41_BACKBONE_K["attn.wkv"],  303),
+            ("attn.wo_b", "attn.wo_b",     dsv41.DSV41_BACKBONE_K["attn.wo_b"], 404),
+        ]:
+            full = f"{pfx}.{sub_name}"
+            W = rd.get_dense_weight(full)
+            res = encode_dense_module_w11(
+                W, _get_h(h_key, W.shape[1]), K=K_rate, seed=10000 + layer_id * 1000 + s_off,
+                H_out=_get_ho(sub_name), seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
+            )
+            for tk, tv in res.items():
+                dense_tensors[f"{full}.htr_{tk}"] = tv
+            quantized_prefixes.add(full)
+
+        # Attention wo_a: 8 independent [1024, 4096] groups @ K4
+        wo_a_full = f"{pfx}.attn.wo_a"
+        wo_a_W = rd.get_dense_weight(wo_a_full)
+        wo_a_Hs = [_get_h(f"attn.wo_a.g{gi}", wo_a_W.shape[1]) for gi in range(dsv41.DSV41_O_GROUPS)]
+        wo_a_t = encode_wo_a_grouped_w11(
+            wo_a_W, wo_a_Hs, K=dsv41.DSV41_BACKBONE_K["attn.wo_a"],
+            seed_base=50000 + layer_id * 1000, o_groups=dsv41.DSV41_O_GROUPS,
+            seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
         )
-        for tk, tv in res.items():
-            dense_tensors[f"{full}.htr_{tk}"] = tv
-        quantized_prefixes.add(full)
+        for tk, tv in wo_a_t.items():
+            dense_tensors[f"{pfx}.attn.{tk}"] = tv
+        quantized_prefixes.add(wo_a_full)
 
-    # Attention wo_a: 8 independent [1024, 4096] groups @ K4
-    wo_a_full = f"{pfx}.attn.wo_a"
-    wo_a_W = rd.get_dense_weight(wo_a_full)
-    wo_a_Hs = [_get_h(f"attn.wo_a.g{gi}", wo_a_W.shape[1]) for gi in range(dsv41.DSV41_O_GROUPS)]
-    wo_a_t = encode_wo_a_grouped_w11(
-        wo_a_W, wo_a_Hs, K=dsv41.DSV41_BACKBONE_K["attn.wo_a"],
-        seed_base=50000 + layer_id * 1000, o_groups=dsv41.DSV41_O_GROUPS,
-        seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
-    )
-    for tk, tv in wo_a_t.items():
-        dense_tensors[f"{pfx}.attn.{tk}"] = tv
-    quantized_prefixes.add(wo_a_full)
+        # Optional Engram wkv (L1 & L14) @ K5
+        eng_wkv_full = f"{pfx}.engram.wkv"
+        if rd.has(f"{eng_wkv_full}.weight"):
+            W_eng = rd.get_dense_weight(eng_wkv_full)
+            res = encode_dense_module_w11(
+                W_eng, _get_h("engram.wkv", W_eng.shape[1]), K=dsv41.DSV41_BACKBONE_K["engram.wkv"],
+                seed=70000 + layer_id * 1000, seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
+            )
+            for tk, tv in res.items():
+                dense_tensors[f"{eng_wkv_full}.htr_{tk}"] = tv
+            quantized_prefixes.add(eng_wkv_full)
 
-    # Optional Engram wkv (L1 & L14) @ K5
-    eng_wkv_full = f"{pfx}.engram.wkv"
-    if rd.has(f"{eng_wkv_full}.weight"):
-        W_eng = rd.get_dense_weight(eng_wkv_full)
-        res = encode_dense_module_w11(
-            W_eng, _get_h("engram.wkv", W_eng.shape[1]), K=dsv41.DSV41_BACKBONE_K["engram.wkv"],
-            seed=70000 + layer_id * 1000, seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
-        )
-        for tk, tv in res.items():
-            dense_tensors[f"{eng_wkv_full}.htr_{tk}"] = tv
-        quantized_prefixes.add(eng_wkv_full)
+        _atomic_save(dense_tensors, dense_path)
 
-    save_file(dense_tensors, dense_path)
+        # 2. Shared expert @ K5 (isolated for zero-recal Phase-2 SO4-K5 swap)
+        sh_tensors = {}
+        for sname, h_key, s_off in [
+            ("w1", "shared_experts.w13", 11),
+            ("w3", "shared_experts.w13", 22),
+            ("w2", "shared_experts.w2",  33),
+        ]:
+            full = f"{pfx}.ffn.shared_experts.{sname}"
+            W = rd.get_dense_weight(full)
+            res = encode_dense_module_w11(
+                W, _get_h(h_key, W.shape[1]), K=dsv41.DSV41_BACKBONE_K[f"shared_experts.{sname}"],
+                seed=20000 + layer_id * 1000 + s_off, H_out=_get_ho(f"shared_experts.{sname}"),
+                seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
+            )
+            for tk, tv in res.items():
+                sh_tensors[f"{full}.htr_{tk}"] = tv
+            quantized_prefixes.add(full)
+        _atomic_save(sh_tensors, sh_path)
 
-    # 2. Shared expert @ K5 (isolated for zero-recal Phase-2 SO4-K5 swap)
-    sh_tensors = {}
-    for sname, h_key, s_off in [
-        ("w1", "shared_experts.w13", 11),
-        ("w3", "shared_experts.w13", 22),
-        ("w2", "shared_experts.w2",  33),
-    ]:
-        full = f"{pfx}.ffn.shared_experts.{sname}"
-        W = rd.get_dense_weight(full)
-        res = encode_dense_module_w11(
-            W, _get_h(h_key, W.shape[1]), K=dsv41.DSV41_BACKBONE_K["shared_experts"],
-            seed=20000 + layer_id * 1000 + s_off, H_out=_get_ho(f"shared_experts.{sname}"),
-            seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
-        )
-        for tk, tv in res.items():
-            sh_tensors[f"{full}.htr_{tk}"] = tv
-        quantized_prefixes.add(full)
-    save_file(sh_tensors, sh_path)
 
     # 3. Routed MoE pool (variable-K HTR-W1.1-MoE, shared_layer_su=True, twosided H_out on w2, scale_refit=True)
-    n_exp = dsv41.DSV41_NUM_EXPERTS if max_experts is None else min(int(max_experts), dsv41.DSV41_NUM_EXPERTS)
+    n_exp = dsv41.DSV41_EXPERTS if max_experts is None else min(int(max_experts), dsv41.DSV41_EXPERTS)
     k4_slice = list(k4_row[:n_exp])
     raw_experts = []
     for e in range(n_exp):
@@ -258,11 +314,13 @@ def encode_dsv41_layer(
         H_w13 = H_shared_w13
         H_w2 = torch.eye(dsv41.DSV41_MOE_INTER, dtype=torch.float32)
 
+    k4_w2_slice = None if k4_row_w2 is None else list(k4_row_w2[:n_exp])
     moe_packed = dsv41.encode_dsv41_moe_layer(
         raw_experts, H_w13, H_w2, k4_slice, layer_id=layer_id,
+        k4_row_w2=k4_w2_slice,
         H_out_w2=_get_ho("moe_residual"),
         shared_layer_su=True, seam=seam, intra_block_curv=intra_block_curv,
-        scale_refit=True, damp=damp, device=device,
+        scale_refit=True, damp=damp, device=device, generator=generator,
     )
     moe_tensors = {
         f"{pfx}.ffn.experts.w13.qweight_pool": moe_packed["w13_qweight_pool"],
@@ -276,21 +334,24 @@ def encode_dsv41_layer(
         f"{pfx}.ffn.experts.w2.su": moe_packed["w2_su"],
         f"{pfx}.ffn.experts.w2.sv": moe_packed["w2_sv"],
     }
-    save_file(moe_tensors, moe_path)
+    _atomic_save(moe_tensors, moe_path)
 
-    # 4. Exact unquantized passthrough (norms, hc_*, attn_sink, compressor, indexer, gate, engram q/k)
     unq_tensors = {}
-    layer_prefix = f"{pfx}."
-    for key in sorted(rd.weight_map.keys()):
-        if not key.startswith(layer_prefix):
-            continue
-        if ".ffn.experts." in key or ".engram.embed." in key:
-            continue
-        base = key.rsplit(".", 1)[0]
-        if base in quantized_prefixes:
-            continue
-        unq_tensors[key] = rd.get_raw(key).contiguous()
-    save_file(unq_tensors, unq_path)
+    if not moe_only:
+        # 4. Exact unquantized passthrough (norms, hc_*, attn_sink, compressor, indexer, gate, engram q/k)
+        unq_tensors = {}
+        layer_prefix = f"{pfx}."
+        for key in sorted(rd.weight_map.keys()):
+            if not key.startswith(layer_prefix):
+                continue
+            if ".ffn.experts." in key or ".engram.embed." in key:
+                continue
+            base = key.rsplit(".", 1)[0]
+            if base in quantized_prefixes:
+                continue
+            unq_tensors[key] = rd.get_raw(key).contiguous()
+        _atomic_save(unq_tensors, unq_path)
+
 
     if delete_layer_hessians and hessians_dir:
         for fp in glob.glob(os.path.join(hessians_dir, "hessians_moe", f"layer_{layer_id:02d}_rank*.safetensors")):
@@ -308,45 +369,62 @@ def encode_dsv41_head_and_draft(
     out_dir: str,
     *,
     device: str = "cuda",
+    resume: bool = True,
     encode_draft: bool = True,
     seam: str = "qtip",
     intra_block_curv: bool = True,
     damp: float = 0.01,
+    generator: str = "rdna24",
 ):
     """Encode K5 lm_head, DSpark-5 MTP draft layers (mtp.0..2), and passthrough top-level embed/norm/vision."""
     t0 = time.perf_counter()
     # 1. K5 lm_head
-    head_H = torch.eye(dsv41.DSV41_HIDDEN, dtype=torch.float32)
-    if hessians_dir:
-        hp = os.path.join(hessians_dir, "hessians_dense", "head.safetensors")
-        if os.path.exists(hp):
-            head_H = load_file(hp)["head.H_in"]
-    W_head = rd.get_dense_weight("head")
-    res_head = encode_dense_module_w11(
-        W_head, head_H, K=dsv41.DSV41_BACKBONE_K["head"], seed=999001,
-        seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
-    )
-    save_file({f"head.htr_{k}": v for k, v in res_head.items()}, os.path.join(out_dir, "dense", "head.safetensors"))
+    head_path = os.path.join(out_dir, "dense", "head.safetensors")
+    if resume and os.path.exists(head_path):
+        print("[Head] Already encoded (--resume), skipping.", flush=True)
+    else:
+        head_H = torch.eye(dsv41.DSV41_HIDDEN, dtype=torch.float32)
+        if hessians_dir:
+            hp = os.path.join(hessians_dir, "hessians_dense", "head.safetensors")
+            if os.path.exists(hp):
+                head_H = load_file(hp)["head.H_in"].float()
+                head_H = 0.5 * (head_H + head_H.T)
+        W_head = rd.get_dense_weight("head")
+        res_head = encode_dense_module_w11(
+            W_head, head_H, K=dsv41.DSV41_BACKBONE_K["head"], seed=999001,
+            seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
+        )
+        _atomic_save({f"head.htr_{k}": v for k, v in res_head.items()}, head_path)
+        print(f"[Head] Encoded K5 lm_head in {(time.perf_counter()-t0)/60:.2f} min!", flush=True)
 
     # 2. Top-level unquantized passthrough (embed, norm, image_*, vision, aligner)
-    top_unq = {}
-    vis_unq = {}
-    for key in sorted(rd.weight_map.keys()):
-        if key.startswith("layers.") or key.startswith("mtp.") or key == "head.weight":
-            continue
-        if key.startswith("vision.") or key.startswith("aligner."):
-            vis_unq[key] = rd.get_raw(key).contiguous()
-        else:
-            top_unq[key] = rd.get_raw(key).contiguous()
-    if top_unq:
-        save_file(top_unq, os.path.join(out_dir, "unquantized", "top.safetensors"))
-    if vis_unq:
-        save_file(vis_unq, os.path.join(out_dir, "unquantized", "vision.safetensors"))
+    top_path = os.path.join(out_dir, "unquantized", "top.safetensors")
+    vis_path = os.path.join(out_dir, "unquantized", "vision.safetensors")
+    if resume and os.path.exists(top_path) and os.path.exists(vis_path):
+        print("[Top/Vision] Already saved (--resume), skipping.", flush=True)
+    else:
+        top_unq = {}
+        vis_unq = {}
+        for key in sorted(rd.weight_map.keys()):
+            if key.startswith("layers.") or key.startswith("mtp.") or key == "head.weight":
+                continue
+            if key.startswith("vision.") or key.startswith("aligner."):
+                vis_unq[key] = rd.get_raw(key).contiguous()
+            else:
+                top_unq[key] = rd.get_raw(key).contiguous()
+        if top_unq:
+            _atomic_save(top_unq, top_path)
+        if vis_unq:
+            _atomic_save(vis_unq, vis_path)
 
     # 3. DSpark-5 draft layers (mtp.0..2) isolated in draft/ (Phase-2 SO4 swap target!)
     if encode_draft:
         for m in range(3):
             pfx = f"mtp.{m}"
+            mtp_path = os.path.join(out_dir, "draft", f"mtp_{m:02d}.safetensors")
+            if resume and os.path.exists(mtp_path):
+                print(f"[Draft mtp.{m}] Already encoded (--resume), skipping.", flush=True)
+                continue
             if not rd.has(f"{pfx}.attn.wq_a.weight"):
                 continue
             d_tens = {}
@@ -363,7 +441,7 @@ def encode_dsv41_head_and_draft(
                 res = encode_dense_module_w11(
                     W, torch.eye(W.shape[1], dtype=torch.float32), K=K_rate,
                     seed=800000 + m * 1000 + soff, seam=seam, intra_block_curv=intra_block_curv,
-                    damp=damp, device=device,
+                    damp=damp, device=device, generator=generator,
                 )
                 for tk, tv in res.items():
                     d_tens[f"{full}.htr_{tk}"] = tv
@@ -375,7 +453,7 @@ def encode_dsv41_head_and_draft(
                 wo_a_t = encode_wo_a_grouped_w11(
                     wo_a_W, [torch.eye(wo_a_W.shape[1], dtype=torch.float32)] * dsv41.DSV41_O_GROUPS,
                     K=3, seed_base=850000 + m * 1000, o_groups=dsv41.DSV41_O_GROUPS,
-                    seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device,
+                    seam=seam, intra_block_curv=intra_block_curv, damp=damp, device=device, generator=generator,
                 )
                 for tk, tv in wo_a_t.items():
                     d_tens[f"{pfx}.attn.{tk}"] = tv
@@ -399,11 +477,11 @@ def encode_dsv41_head_and_draft(
                     torch.eye(dsv41.DSV41_MOE_INTER, dtype=torch.float32),
                     [8] * len(raw_exp),  # K2.00 uniform for DSpark-5 draft experts
                     layer_id=40 + m, shared_layer_su=True, seam=seam,
-                    intra_block_curv=intra_block_curv, scale_refit=True, damp=damp, device=device,
+                    intra_block_curv=intra_block_curv, scale_refit=True, damp=damp, device=device, generator=generator,
                 )
-                for k_pool, v_pool in mp.items():
-                    if isinstance(v_pool, torch.Tensor):
-                        d_tens[f"{pfx}.ffn.experts.{k_pool}"] = v_pool
+                for grp in ("w13", "w2"):
+                    for fld in ("qweight_pool", "meta", "scales", "su", "sv"):
+                        d_tens[f"{pfx}.ffn.experts.{grp}.{fld}"] = mp[f"{grp}_{fld}"]
 
             # Passthrough remaining mtp.{m}.* aux weights (norms, hc_*, gate, markov head)
             for key in sorted(rd.weight_map.keys()):
@@ -413,15 +491,15 @@ def encode_dsv41_head_and_draft(
                     continue
                 d_tens[key] = rd.get_raw(key).contiguous()
 
-            save_file(d_tens, os.path.join(out_dir, "draft", f"mtp_{m:02d}.safetensors"))
+            _atomic_save(d_tens, mtp_path)
             print(f"[Draft mtp.{m}] Encoded ({len(raw_exp)} experts @ K2.00)!", flush=True)
 
     print(f"[Head + Draft + Top] DONE in {(time.perf_counter()-t0)/60:.2f} min", flush=True)
 
 
-def finalize_manifest(model_dir, hessians_dir, out_dir):
+def finalize_manifest(model_dir, hessians_dir, out_dir, generator="rdna24"):
     """Copy tokenizer/config + dense Hessians (for Phase-2 SO4 swaps) and emit SHA-256 manifest.json."""
-    for fname in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+    for fname in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "special_tokens_map.json"):
         src = os.path.join(model_dir, fname)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(out_dir, fname))
@@ -432,9 +510,10 @@ def finalize_manifest(model_dir, hessians_dir, out_dir):
             os.makedirs(dst_hd, exist_ok=True)
             for fn in os.listdir(src_hd):
                 shutil.copy2(os.path.join(src_hd, fn), os.path.join(dst_hd, fn))
-        src_plan = os.path.join(hessians_dir, "alloc_plan.json")
-        if os.path.exists(src_plan):
-            shutil.copy2(src_plan, os.path.join(out_dir, "alloc_plan.json"))
+        for extra_fn in ("alloc_plan.json", "routing_stats.safetensors"):
+            src_ex = os.path.join(hessians_dir, extra_fn)
+            if os.path.exists(src_ex):
+                shutil.copy2(src_ex, os.path.join(out_dir, extra_fn))
 
     groups = {}
     for gname, meta in [
@@ -457,7 +536,7 @@ def finalize_manifest(model_dir, hessians_dir, out_dir):
     manifest = {
         "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "wire": "HTR-W1.1",
-        "generator": "rdna24",
+        "generator": generator,
         "backbone_policy": dsv41.DSV41_BACKBONE_K,
         "twosided_hout": True,
         "kl_refit_ready": True,
@@ -622,6 +701,12 @@ def main():
     ap.add_argument("--max-experts", type=int, default=None, help="Optional cap on routed experts per layer (Layer-0 test)")
     ap.add_argument("--no-resume", action="store_true", help="Re-encode even if layer files already exist")
     ap.add_argument("--delete-layer-hessians", action="store_true", help="Delete hessians_moe/layer_L_rank*.safetensors after layer is encoded")
+    ap.add_argument("--generator", default="rdna24", choices=list(wire.VALID_GENERATORS), help="HTR codebook generator (default: rdna24)")
+    ap.add_argument("--moe-only", action="store_true", help="Only encode routed_moe/layer_XX.safetensors (reuse shared trunk/draft/engram)")
+    ap.add_argument("--fixed-k4", type=int, default=0, help="Override alloc_plan with uniform k4 (e.g. 12 for K3.00, 10 for K2.50)")
+    ap.add_argument("--fixed-w2-k4", type=int, default=0, help="Optional separate uniform k4 for w2 (down_proj) on --w2-k4-layers (or all layers if empty)")
+    ap.add_argument("--w2-k4-layers", default="", help="Comma-separated layer IDs that receive --fixed-w2-k4 (e.g. 0,1,23,27,29,30,31,32,33,34,35,36,37,38,39)")
+    ap.add_argument("--plan-json", default="", help="Optional explicit alloc_plan JSON path (supports optional k4_plan_w2 for per-expert asymmetric w13/w2)")
     ap.add_argument("--finalize-manifest", action="store_true", help="Emit final manifest.json + copy dense Hessians")
     args = ap.parse_args()
 
@@ -637,39 +722,58 @@ def main():
         os.makedirs(os.path.join(args.out, sub), exist_ok=True)
 
     if args.finalize_manifest:
-        finalize_manifest(args.model_dir, args.hessians_dir or None, args.out)
+        finalize_manifest(args.model_dir, args.hessians_dir or None, args.out, generator=args.generator)
         return
 
     rd = dsv41_calib.DSV41ShardReader(args.model_dir, max_open=4)
     try:
-        # Load global knapsack allocation plan (or fallback uniform K1.50 = k4=6 if none supplied)
+        # Load global knapsack allocation plan (supports optional asymmetric k4_plan_w2!)
         k4_plan = None
-        if args.hessians_dir:
-            pp = os.path.join(args.hessians_dir, "alloc_plan.json")
-            if os.path.exists(pp):
-                with open(pp, "r", encoding="utf-8") as f:
-                    k4_plan = json.load(f)["k4_plan"]
-        if k4_plan is None:
-            k4_plan = [[6] * dsv41.DSV41_NUM_EXPERTS for _ in range(dsv41.DSV41_NUM_LAYERS)]
+        k4_plan_w2 = None
+        pp = args.plan_json or (os.path.join(args.hessians_dir, "alloc_plan.json") if args.hessians_dir else "")
+        if pp and os.path.exists(pp):
+            with open(pp, "r", encoding="utf-8") as f:
+                pj = json.load(f)
+                k4_plan = pj["k4_plan"]
+                k4_plan_w2 = pj.get("k4_plan_w2", None)
+                if k4_plan_w2 is not None:
+                    print(f"[Plan] Loaded asymmetric k4_plan + k4_plan_w2 from {pp}", flush=True)
+        if args.fixed_k4 > 0:
+            assert args.fixed_k4 in wire.K4_SCHED, f"Invalid --fixed-k4={args.fixed_k4}"
+            k4_plan = [[int(args.fixed_k4)] * dsv41.DSV41_EXPERTS for _ in range(dsv41.DSV41_LAYERS)]
+            print(f"[Plan] Overriding k4_plan with uniform k4={args.fixed_k4} (K={args.fixed_k4/4.0:.2f})", flush=True)
+        elif k4_plan is None:
+            k4_plan = [[6] * dsv41.DSV41_EXPERTS for _ in range(dsv41.DSV41_LAYERS)]
 
         if args.layer_range:
             l0, l1 = (int(x) for x in args.layer_range.split(":"))
             layers = list(range(l0, l1))
         else:
-            layers = [L for L in range(dsv41.DSV41_NUM_LAYERS) if L % args.world_size == args.rank]
+            layers = [L for L in range(dsv41.DSV41_LAYERS) if L % args.world_size == args.rank]
 
+        w2_k4_layers = {int(x) for x in args.w2_k4_layers.split(",") if x.strip()} if args.w2_k4_layers else None
+        if args.fixed_w2_k4 > 0:
+            assert args.fixed_w2_k4 in wire.K4_SCHED, f"Invalid --fixed-w2-k4={args.fixed_w2_k4}"
+            print(f"[Plan] Asymmetric w2 override: k4_w2={args.fixed_w2_k4} (K={args.fixed_w2_k4/4.0:.2f}) on layers={sorted(w2_k4_layers) if w2_k4_layers is not None else 'ALL'}", flush=True)
         print(f"[Rank {args.rank}/{args.world_size} on {args.device}] Encoding layers {layers}...", flush=True)
         for L in layers:
+            w2_row = None if k4_plan_w2 is None else k4_plan_w2[L]
+            if args.fixed_w2_k4 > 0 and (w2_k4_layers is None or L in w2_k4_layers):
+                w2_row = [int(args.fixed_w2_k4)] * dsv41.DSV41_EXPERTS
             encode_dsv41_layer(
                 rd, L, k4_plan[L], args.hessians_dir or None, args.out,
                 device=args.device, resume=not args.no_resume, max_experts=args.max_experts,
                 delete_layer_hessians=args.delete_layer_hessians,
+                generator=args.generator,
+                moe_only=args.moe_only,
+                k4_row_w2=w2_row,
             )
 
         if args.encode_head:
             encode_dsv41_head_and_draft(
                 rd, args.hessians_dir or None, args.out,
-                device=args.device, encode_draft=not args.no_draft,
+                device=args.device, resume=not args.no_resume, encode_draft=not args.no_draft,
+                generator=args.generator,
             )
     finally:
         rd.close()
