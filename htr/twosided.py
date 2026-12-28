@@ -22,27 +22,11 @@ Lineage / attribution:
   codec and HTR-W1 wire format.
 """
 
-from contextlib import contextmanager
 import torch
 
 from . import encode, wire
 
-
-@contextmanager
-def _no_tf32():
-    """Disable TF32 during Hessian/Cholesky linear algebra when CUDA is present."""
-    if not torch.cuda.is_available():
-        yield
-        return
-    prev_mm = torch.backends.cuda.matmul.allow_tf32
-    prev_cd = torch.backends.cudnn.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    try:
-        yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev_mm
-        torch.backends.cudnn.allow_tf32 = prev_cd
+_no_tf32 = wire.no_tf32
 
 
 def prep_H_norm(H, damp=0.01):

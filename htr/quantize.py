@@ -177,6 +177,7 @@ class LayerDirHessians:
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def capture(model, tok, mods, calib, ncal, seqlen, seed, dev, want_h=True):
     text = open(calib).read()
     ids = tok(text, return_tensors="pt").input_ids[0]

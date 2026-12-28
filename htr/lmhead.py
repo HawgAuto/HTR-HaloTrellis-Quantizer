@@ -16,7 +16,7 @@ import argparse, json, os, random, shutil, time, glob
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from . import encode
+from . import encode, wire
 
 KEY = "lm_head.weight"
 
@@ -36,6 +36,7 @@ def load_head(model_dir):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def cmd_capture(a):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)

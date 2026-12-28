@@ -42,6 +42,7 @@ def rel(W, Q, H):
 HESSIAN_MODES = ("hard", "softp", "shrink", "softp_sq", "softp_sq_blend")
 
 
+@wire.no_tf32()
 def gram_fp32(A, wts=None):
     """Exact raw FP32 Gram matrix (Item 5 MACaQ formulation), symmetrized."""
     Af = A.float()
@@ -51,6 +52,7 @@ def gram_fp32(A, wts=None):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def router_probs(X, gate_weight, batch=8192, dev=None):
     """Compute exact FP32 softmax router probabilities [N, E] in bounded token batches."""
     dev = dev or gate_weight.device
@@ -63,6 +65,7 @@ def router_probs(X, gate_weight, batch=8192, dev=None):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def soft_hessians(X, p_e, G, U, batch=8192, token_wts=None, act_fn=None):
     """Item 5 streaming FP32 soft-p Hessians (Hin, Hdn) over all calibration tokens.
 
@@ -94,6 +97,7 @@ def _norm_psd(H):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def softp_sq_blend_hessians(X, p_e, G, U, batch=8192, token_wts=None,
                             floor_alpha=0.05, n0=512.0, act_fn=None, return_neff=False):
     """HTR v0.2.1 squared-router-probability MoE Hessian with adaptive softp shrinkage floor.

@@ -1,6 +1,24 @@
 """HTR-W1 / HTR-W1.1 wire: bit packing (integer + fractional K), MoE variable-K pools, sign packing, reference decoder."""
+from contextlib import contextmanager
 import math
 import torch
+
+
+@contextmanager
+def no_tf32():
+    """Disable CUDA TF32 matmul/cuDNN during FP32 Hessian/Cholesky/refit linear algebra."""
+    if not torch.cuda.is_available():
+        yield
+        return
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
 
 L = 16
 S = 1 << L

@@ -7,8 +7,11 @@ arithmetic approximation. Zero is a legal binary16 scale for zero/dead rows.
 """
 import torch
 
+from . import wire
+
 
 @torch.no_grad()
+@wire.no_tf32()
 def refit_row_scales(target, code_values, hessian, scales, *, row_batch=128):
     """Refit existing nonnegative finite FP16 row scales without changing codes.
 
@@ -89,6 +92,7 @@ def refit_row_scales(target, code_values, hessian, scales, *, row_batch=128):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def refit_packed(target, hessian, packed, *, damp=0.01, row_batch=128, generator="rdna24"):
     """Refit an existing K2--K5 W1 matrix, preserving all codes/signs and bytes.
 

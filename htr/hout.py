@@ -21,6 +21,8 @@ Lineage / attribution:
 import torch
 import torch.nn.functional as F
 
+from . import wire
+
 
 def to_block_diag_128(H_out):
     """Extract 128x128 diagonal blocks [m // 128, 128, 128] from a dense [m, m] H_out.
@@ -72,6 +74,7 @@ def share_dense_hout_for_moe_down(dense_hout_by_layer, *, block_diag_128=True):
     return out
 
 
+@wire.no_tf32()
 def capture_hout_dense(
     model,
     input_ids,

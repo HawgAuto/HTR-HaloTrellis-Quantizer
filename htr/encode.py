@@ -92,6 +92,7 @@ def apply_gptaq_shift(W, H_hat, cross_delta, beta=0.5, damp=0.01):
 
 
 @torch.no_grad()
+@wire.no_tf32()
 def encode_group(jobs, K, seed=1234, shared_su=True, damp=0.01, max_batch=1024, log=None,
                  *, scale_refit=False, refit_row_batch=128, seam="htr", intra_block_curv=False,
                  su_seed=None, generator="rdna24"):

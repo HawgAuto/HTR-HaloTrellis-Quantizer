@@ -149,6 +149,7 @@ class HTRScaleRefitLinear(nn.Module):
         return (self.W0.float() * m_fp16[:, None]).to(dtype)
 
 
+@wire.no_tf32()
 def refit_kl_scales_and_norms(
     teacher,
     student,
