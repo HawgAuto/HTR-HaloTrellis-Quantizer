@@ -95,6 +95,38 @@ class TestWireFractionalK(unittest.TestCase):
             self.assertTrue(torch.equal(s_int, s_flt))
             self.assertTrue(torch.equal(wire.pack_states(s_int, K), wire.pack_states(s_flt, float(K))))
 
+    def test_rdna24u_generator_codebook_and_dequant(self):
+        states = torch.arange(wire.S, dtype=torch.int64)
+        v_base = wire.gen_values(states, generator="rdna24")
+        v_u = wire.gen_values(states, generator="rdna24u")
+        self.assertEqual(v_u.shape, (wire.S,))
+        self.assertFalse(torch.equal(v_base, v_u))
+        self.assertGreaterEqual(int(v_u.min()), -510)
+        self.assertLessEqual(int(v_u.max()), 510)
+
+        cb_u = wire.codebook_f32("cpu", generator="rdna24u")
+        self.assertAlmostEqual(float(cb_u.pow(2).mean().sqrt()), 1.0, places=5)
+        self.assertAlmostEqual(
+            wire.cbscale("rdna24u"),
+            float(1.0 / v_u.double().pow(2).mean().sqrt()),
+            places=10,
+        )
+
+        g = torch.Generator().manual_seed(123)
+        qw = torch.randint(-2**31, 2**31 - 1, (8, 8, 12), dtype=torch.int32, generator=g)  # k4=6 (K1.50)
+        scales = torch.ones(128, dtype=torch.float16)
+        su8 = wire.pack_signs(torch.ones(128))
+        sv8 = wire.pack_signs(torch.ones(128))
+        q_base = wire.dequant_Q(qw, scales, generator="rdna24")
+        q_u = wire.dequant_Q(qw, scales, generator="rdna24u")
+        self.assertEqual(q_u.shape, (128, 128))
+        self.assertFalse(torch.allclose(q_base, q_u))
+        w_u = wire.dequant(qw, scales, su8, sv8, generator="rdna24u")
+        self.assertEqual(w_u.shape, (128, 128))
+        self.assertTrue(torch.isfinite(w_u).all())
+        with self.assertRaises(ValueError):
+            wire.gen_values(states[:4], generator="invalid_gen")
+
     def test_dequant_and_moe_variable_k_pool(self):
         g = torch.Generator().manual_seed(99)
         m, n = 128, 256

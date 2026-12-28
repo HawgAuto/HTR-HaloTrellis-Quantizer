@@ -1,6 +1,14 @@
 # HTR component status
 
-## v0.4.0 (Current): Two-sided Kronecker-Fisher encoding, zero-byte logit-KL refit, `SO4-5.00`, and Spark-X2.6
+## v0.5.0 (Current): HTR-W1.1 fractional-K, Ungerboeck `rdna24u`, and 8-GPU DeepSeek-V4.1 pipeline
+
+- **HTR-W1.1 fractional-K wire & CUDA/HIP cooperative Viterbi (`htr/wire.py`, `htr/vit_v2.py`):** Supports `k4 ∈ {4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32}` (`K1.00`–`K5.00`) via periodic 4-step `K4_SCHED` shift schedules and variable-K MoE pools (`pack_moe_pool`, `dequant_moe_expert`). Measured `gfx1151` QTIP-seam Gaussian SQNR: `K1.00=5.64`, `K1.50=8.64`, `K2.00=11.59`, `K2.50=14.53`, `K3.00=17.43` dB. Integer `K2`–`K5` streams remain 100% bit-identical to `HTR-W1`.
+- **Ungerboeck-tuned `rdna24u` generator (`htr/wire.py`, `htr/encode.py`, `htr/twosided.py`, `htr/scale_refit.py`, `htr/kl_refit.py`, `htr/w11_kernels.py`, `htr/csrc/htr_w11_kernels.hip`):** Opt-in `generator="rdna24u"` (`GEN_RDNA24U_A = 0xEA4397`, `GEN_RDNA24U_B = 0x6AFD260B`, `h += h << 20`, costing `1× v_mad_u32_u24 + 1× v_lshl_add_u32` with `+0` VGPRs); `rdna24` remains the unchanged default.
+- **Full 8-GPU DeepSeek-V4.1 pipeline (`htr/dsv41.py`, `htr/dsv41_calib.py`, `htr/dsv41_encode.py`, `htr/w11_kernels.py`, `htr/csrc/htr_w11_kernels.hip`, `scripts/dsv41_collect_hessians.py`, `scripts/compress_dsv41_engram_lm4.py`, `scripts/run_dsv41_cloud_8gpu.sh`):** Mixed-K per-expert MoE + dense quantization with two-sided `H_out` wavefront BlockLDLQ, split `w2` rates, zero-byte `kl_refit`, HBM3e GPU-resident & lazy rank MoE Hessians, direct HF TP loader, split-pod RunPod Network Volume modes, `lm4` Engram compression, locked v4 8M MaCa calibration scripts, and `gfx1151` mixed-K MoE HIP kernels.
+- **Compatibility:** Integer `HTR-W1` (`K2`–`K5`, `rdna24`) wire format and defaults are 100% unchanged and backward-compatible with `v0.2.0`–`v0.4.0`.
+- **Regression verification:** CPU-only `python3 -m unittest discover -s tests -v`: **176 tests run, 167 passed, 9 skipped** (the 9 skipped tests are GPU-only `vit_v2` fractional-K, `w11_kernels`, and `sudot4` parity tests).
+
+## v0.4.0: Two-sided Kronecker-Fisher encoding, zero-byte logit-KL refit, `SO4-5.00`, and Spark-X2.6
 
 - **Two-sided Kronecker-Fisher wavefront BlockLDLQ & `H_out` capture (`htr/twosided.py`, `htr/hout.py`, `htr/quantize.py`, `htr/moe_encode.py`):** Opt-in `--twosided` / `--hout` / `--hout-samples` (dense) and `--hout-down` (MoE routed `down_proj` residual-stream sharing) minimizing $\mathrm{tr}(H_{\text{out}} (W - \hat{W}) H_{\text{in}} (W - \hat{W})^T)$ across `16×16` Hadamard-rotated trellis tiles with dense, `128×128` block-diagonal, or diagonal `H_out`, 2D intra-tile CurveTQ weighting, and zero `HTR-W1` wire change (adapted from FITQ, Apache-2.0).
 - **Zero-byte post-pack end-to-end logit-KL refit (`htr/kl_refit.py`, `htr-kl-refit`):** Single-epoch cosine teacher logit-KL distillation optimizing existing FP16 `htr_scales` (exact IEEE FP16 round-back, 0 extra bytes) and 1D norm weights while keeping packed `htr_qweight` codes and `htr_su`/`htr_sv` signs 100% bit-identical (inspired by EXL3-KFC, MIT; optional `svh` research mode).

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "halo-trellis"
-version = "0.4.0"
+version = "0.5.0"
 description = "HTR: low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,4 +28,4 @@ htr = "htr.vllm_plugin:register"
 include = ["htr*"]
 
 [tool.setuptools.package-data]
-htr = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.c"]
+htr = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.c", "csrc/*.hip"]

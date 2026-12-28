@@ -1,10 +1,10 @@
 ![Halo Trellis: a copper path woven through a sculptural trellis halo. More model. Fewer weight bytes.](media/hero.png)
 
-# HTR — Halo Trellis (`v0.4.0`)
+# HTR — Halo Trellis (`v0.5.0`)
 
-**More model. Fewer bytes. Two-sided Fisher encoding, zero-byte logit-KL refit, and XDNA2 `SO4-5.00`.**
+**More model. Fewer bytes. HTR-W1.1 fractional-K, Ungerboeck `rdna24u`, and 8-GPU DeepSeek-V4.1 quantization.**
 
-**HTR v0.4.0 — Precision low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs.**
+**HTR v0.5.0 — Precision low-bit trellis quantization for AMD Strix Halo GPUs and XDNA2 NPUs.**
 
 HTR combines Hessian-aware encoding, rotated trellis quantization, and hardware-aligned codebooks to preserve model fidelity while storing and moving fewer weight bytes across AMD Strix Halo GPUs (`HTR-W1`) and XDNA2 / AIE2P NPUs (`SO4-3.00` / `SO4-5.00`).
 
@@ -12,7 +12,17 @@ The goal is practical: **more model in memory, less weight traffic per generated
 
 HTR was inspired by `exlr8` and builds on work by the ExLlamaV3/EXL3, QTIP, QuIP/QuIP#, GPTQ/LDLQ, FITQ, EXL3-KFC, Halogen, and CIRU authors. We gratefully acknowledge that foundation; our [lineage and technical differences](docs/LINEAGE.md) explain how HTR specializes the codebook, checkpoint format, and execution path for Strix Halo.
 
-[What's new in v0.4.0](#whats-new-in-v040) · [What's new in v0.3.1](#whats-new-in-v031) · [Calibration schema](docs/CALIBRATION_SCHEMA.md) · [Findings & evidence](docs/EVIDENCE.md) · [How it works](docs/METHODOLOGY.md) · [Get started](docs/USAGE.md) · [Format specification](docs/FORMAT.md) · [XDNA2 NPU (`SO4-3.00` / `SO4-5.00`)](docs/XDNA_SO4.md) · [Research & references](docs/REFERENCES.md)
+[What's new in v0.5.0](#whats-new-in-v050) · [What's new in v0.4.0](#whats-new-in-v040) · [What's new in v0.3.1](#whats-new-in-v031) · [Calibration schema](docs/CALIBRATION_SCHEMA.md) · [Findings & evidence](docs/EVIDENCE.md) · [How it works](docs/METHODOLOGY.md) · [Get started](docs/USAGE.md) · [Format specification](docs/FORMAT.md) · [XDNA2 NPU (`SO4-3.00` / `SO4-5.00`)](docs/XDNA_SO4.md) · [Research & references](docs/REFERENCES.md)
+
+## What's new in v0.5.0
+
+`v0.5.0` introduces **HTR-W1.1 fractional-K quantization (`K1.00`–`K5.00`)**, the **Ungerboeck-tuned `rdna24u` generator**, and the **full 8-GPU DeepSeek-V4.1 quantization pipeline** — while keeping integer `HTR-W1` (`K2`–`K5`) wire streams and `rdna24` defaults **100% bit-identical and backward-compatible**:
+
+| Upgrade | What it does | How to use |
+|---|---|---|
+| **HTR-W1.1 fractional-K wire & CUDA/HIP cooperative Viterbi** (`htr/wire.py`, `htr/vit_v2.py`) | Extends `HTR-W1` to quarter-bit rates `k4 ∈ {4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32}` (`K1.00`–`K5.00`) via a periodic 4-step `K4_SCHED` shift schedule and variable-K MoE pools (`pack_moe_pool` / `dequant_moe_expert`). Measured `gfx1151` QTIP-seam Gaussian SQNR: `K1.00=5.64`, `K1.50=8.64`, `K2.00=11.59`, `K2.50=14.53`, `K3.00=17.43` dB. Integer rates `K2`–`K5` produce bit-identical `HTR-W1` streams | Pass fractional `K` (e.g., `K=1.5`, `K=2.5`) to `htr.wire`, `htr.vit_v2`, `htr.encode`, `htr.twosided`, or `htr.dsv41` |
+| **Ungerboeck-tuned `rdna24u` generator** (`htr/wire.py`, `htr/encode.py`, `htr/twosided.py`, `htr/scale_refit.py`, `htr/kl_refit.py`, `htr/w11_kernels.py`) | Opt-in generator `rdna24u` (`GEN_RDNA24U_A = 0xEA4397`, `GEN_RDNA24U_B = 0x6AFD260B`, `h += h << 20`) costing `1× v_mad_u32_u24 + 1× v_lshl_add_u32` with `+0` VGPRs on RDNA 3.5; `rdna24` remains the unchanged default | Pass `generator="rdna24u"` to encoder, refit, wire, or `htr.w11_kernels` APIs |
+| **Full 8-GPU DeepSeek-V4.1 pipeline & mixed-K HIP kernels** (`htr/dsv41*.py`, `htr/w11_kernels.py`, `htr/csrc/htr_w11_kernels.hip`, `scripts/dsv41_*.py`, `scripts/run_dsv41_cloud_8gpu.sh`) | End-to-end mixed-K MoE + dense quantization driver with two-sided `H_out` wavefront BlockLDLQ, split `w2` rates, HBM3e GPU-resident & lazy rank MoE Hessians, direct HF TP loader, split-pod RunPod Network Volume modes, `lm4` Engram compression (`scripts/compress_dsv41_engram_lm4.py`), locked v4 8M MaCa calibration scripts, and `gfx1151` mixed-K MoE HIP kernels | See `scripts/run_dsv41_cloud_8gpu.sh`, `htr/dsv41_encode.py`, and `scripts/dsv41_collect_hessians.py` |
 
 ## What's new in v0.4.0
 
