@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import encode, wire
+from . import encode, hadasmooth, wire
 
 
 def _get_submodule(root, name):
@@ -167,6 +167,9 @@ def refit_kl_scales_and_norms(
     valid_mask=None,
     grad_clip=1.0,
     clamp_log=0.5,
+    hadasmooth_lm_head=False,
+    freeze_final_norm=False,
+    lm_head_lr_mult=0.25,
     device=None,
     log=None,
 ):
@@ -224,11 +227,58 @@ def refit_kl_scales_and_norms(
         wrappers[name] = wmod
         scale_params.append(wmod.log_delta)
 
+    hs_head_name = None
+    hs_head_orig_dt = None
+    hs_tied_embed_names = []
+    hs_params = []
+    hs_hooks = []
+    frozen_norm_mod = None
+    if hadasmooth_lm_head:
+        hs_head_name = hadasmooth._find_lm_head_name(student)
+        if hs_head_name in packed_map:
+            raise ValueError(
+                f"hadasmooth_lm_head requires an uncompressed nn.Linear {hs_head_name} "
+                "(apply before packing lm_head with htr.lmhead)"
+            )
+        head_raw = hadasmooth._get_submod(student, hs_head_name)
+        hs_head_orig_dt = head_raw.weight.dtype
+        head_ptr = head_raw.weight.data_ptr()
+        for nm, mod in student.named_modules():
+            if isinstance(mod, nn.Embedding) and mod.weight.data_ptr() == head_ptr:
+                hs_tied_embed_names.append(nm)
+        hadasmooth.apply_hadasmooth(student, freeze_final_norm=freeze_final_norm, lm_head_name=hs_head_name)
+        if freeze_final_norm:
+            frozen_norm_mod = hadasmooth._find_final_norm_module(student)
+        hs_wrapped = hadasmooth._get_submod(student, hs_head_name)
+        hs_wrapped.linear.weight.data = hs_wrapped.linear.weight.data.float()
+        hs_wrapped.linear.weight.requires_grad_(True)
+        hs_params.append(hs_wrapped.linear.weight)
+        if hs_wrapped.linear.bias is not None:
+            hs_wrapped.linear.bias.data = hs_wrapped.linear.bias.data.float()
+            hs_wrapped.linear.bias.requires_grad_(True)
+            hs_params.append(hs_wrapped.linear.bias)
+        hs_dt_box = [None]
+        def _hs_pre(_m, inp, box=hs_dt_box):
+            x = inp[0]
+            if isinstance(x, torch.Tensor) and x.is_floating_point() and x.dtype != torch.float32:
+                box[0] = x.dtype
+                return (x.float(),) + inp[1:]
+            box[0] = None
+            return inp
+        hs_hooks.append(hs_wrapped.register_forward_pre_hook(_hs_pre))
+        for enm in hs_tied_embed_names:
+            emod = hadasmooth._get_submod(student, enm)
+            def _emb_post(_m, _inp, out, target_dt=hs_head_orig_dt):
+                return out.to(target_dt) if isinstance(out, torch.Tensor) and out.dtype != target_dt else out
+            hs_hooks.append(emod.register_forward_hook(_emb_post))
+
     norm_entries = []
     norm_params = []
     norm_hooks = []
     if train_norms:
         for nm, mod in student.named_modules():
+            if mod is frozen_norm_mod:
+                continue
             if "norm" in nm.lower() and hasattr(mod, "weight") and mod.weight is not None and mod.weight.ndim == 1:
                 orig_dt = mod.weight.dtype
                 mod.weight.data = mod.weight.data.float()
@@ -268,6 +318,8 @@ def refit_kl_scales_and_norms(
     param_groups = [{"params": scale_params, "lr": lr, "weight_decay": 0.0}]
     if norm_params:
         param_groups.append({"params": norm_params, "lr": lr * norm_lr_mult, "weight_decay": 0.0})
+    if hs_params:
+        param_groups.append({"params": hs_params, "lr": lr * lm_head_lr_mult, "weight_decay": 0.0})
     opt = torch.optim.AdamW(param_groups)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=lr * 0.05)
 
@@ -307,7 +359,7 @@ def refit_kl_scales_and_norms(
 
         kl.backward()
         if grad_clip is not None and grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(scale_params + norm_params, grad_clip)
+            torch.nn.utils.clip_grad_norm_(scale_params + norm_params + hs_params, grad_clip)
         opt.step()
         sched.step()
         history.append(float(kl.item()))
@@ -317,7 +369,7 @@ def refit_kl_scales_and_norms(
 
     elapsed = time.time() - t0
 
-    for h in norm_hooks:
+    for h in norm_hooks + hs_hooks:
         h.remove()
 
     updated_packed = {}
@@ -357,11 +409,28 @@ def refit_kl_scales_and_norms(
                 p.requires_grad_(False)
                 updated_norms[pname] = p.detach().cpu().clone()
 
+    updated_extra = {}
+    if hadasmooth_lm_head:
+        hadasmooth.fold_hadamard_weights(student)
+        unwrapped_head = hadasmooth._get_submod(student, hs_head_name)
+        unwrapped_head.weight.data = unwrapped_head.weight.data.to(hs_head_orig_dt)
+        unwrapped_head.weight.requires_grad_(False)
+        updated_extra[hs_head_name + ".weight"] = unwrapped_head.weight.detach().cpu().clone()
+        if unwrapped_head.bias is not None:
+            unwrapped_head.bias.data = unwrapped_head.bias.data.to(hs_head_orig_dt)
+            unwrapped_head.bias.requires_grad_(False)
+            updated_extra[hs_head_name + ".bias"] = unwrapped_head.bias.detach().cpu().clone()
+        for enm in hs_tied_embed_names:
+            emod = hadasmooth._get_submod(student, enm)
+            emod.weight = unwrapped_head.weight
+            updated_extra[enm + ".weight"] = emod.weight.detach().cpu().clone()
+
     student.eval()
     tail_k = min(8, len(history))
     return dict(
         updated_packed=updated_packed,
         updated_norms=updated_norms,
+        updated_extra=updated_extra,
         history=history,
         initial_kl=history[0],
         final_kl=sum(history[-tail_k:]) / tail_k,
@@ -397,7 +466,7 @@ def _load_packed_checkpoint(quant_dir):
     return packed, tensors, file_of
 
 
-def _save_refit_checkpoint(quant_dir, out_dir, tensors, file_of, updated_packed, updated_norms, mode, report):
+def _save_refit_checkpoint(quant_dir, out_dir, tensors, file_of, updated_packed, updated_norms, mode, report, updated_extra=None):
     """Write updated HTR-W1 checkpoint preserving qweight/su/sv bit-identically."""
     from safetensors.torch import save_file
 
@@ -417,6 +486,9 @@ def _save_refit_checkpoint(quant_dir, out_dir, tensors, file_of, updated_packed,
             new_tensors[pre + ".htr_svh"] = rec["svh"].contiguous().cpu()
             file_of[pre + ".htr_svh"] = file_of[pre + ".htr_scales"]
     for pname, val in updated_norms.items():
+        if pname in new_tensors:
+            new_tensors[pname] = val.contiguous().cpu()
+    for pname, val in (updated_extra or {}).items():
         if pname in new_tensors:
             new_tensors[pname] = val.contiguous().cpu()
 
@@ -446,6 +518,8 @@ def main():
     ap.add_argument("--mode", default="htr_scales", choices=["htr_scales", "svh"],
                     help="Scale mode: htr_scales (0 extra wire bytes, default) or svh (post-Hadamard)")
     ap.add_argument("--no-norms", action="store_true", help="Do not update 1D normalization weights")
+    ap.add_argument("--hadasmooth", action="store_true", help="Wrap uncompressed lm_head with HadaSmooth during refit and fold W@H on export")
+    ap.add_argument("--freeze-final-norm", action="store_true", help="Freeze final RMSNorm gamma during --hadasmooth refit (Frozen-gamma bonus)")
     ap.add_argument("--seed", type=int, default=1234, help="RNG seed for calibration sampling")
     args = ap.parse_args()
 
@@ -488,6 +562,8 @@ def main():
         lr=args.lr,
         norm_lr_mult=args.norm_lr_mult,
         train_norms=not args.no_norms,
+        hadasmooth_lm_head=args.hadasmooth,
+        freeze_final_norm=args.freeze_final_norm,
         epochs=args.epochs,
         device=dev,
         log=lambda s: print(s, flush=True),
@@ -507,6 +583,7 @@ def main():
     _save_refit_checkpoint(
         args.quantized, args.out, tensors, file_of,
         res["updated_packed"], res["updated_norms"], args.mode, report,
+        updated_extra=res.get("updated_extra"),
     )
     print(f"KL refit complete: {res['initial_kl']:.6f} -> {res['final_kl']:.6f} in {res['elapsed_s']:.1f}s -> {args.out}")
 
