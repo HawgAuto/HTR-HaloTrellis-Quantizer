@@ -133,3 +133,21 @@ def test_hadasmooth_folded_weights_roundtrip_htr_w11_and_kl_refit():
     )[0]
     W_hat = wire.dequant(rec_head["qweight"], rec_head["scales"], rec_head["su"], rec_head["sv"], generator="rdna24u")
     assert W_hat.shape == (128, 128)
+
+
+def test_apply_hadasmooth_pre_rotate_step0_exact():
+    from htr.hadasmooth import apply_hadasmooth, fold_hadamard_weights
+    torch.manual_seed(7)
+    for tied in (False, True):
+        m = _TinyLM(vocab=64, dim=128, tied=tied)
+        x = torch.randint(0, 64, (2, 10))
+        with torch.no_grad():
+            ref = m(x).clone()
+        apply_hadasmooth(m, freeze_final_norm=True, block_size=128, pre_rotate=True)
+        with torch.no_grad():
+            step0 = m(x).clone()
+        torch.testing.assert_close(step0, ref, rtol=1e-5, atol=1e-4)
+        fold_hadamard_weights(m)
+        with torch.no_grad():
+            folded = m(x).clone()
+        torch.testing.assert_close(folded, ref, rtol=1e-5, atol=1e-4)

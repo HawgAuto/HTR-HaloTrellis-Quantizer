@@ -210,10 +210,12 @@ class HadaSmoothLinear(nn.Module):
         return self.linear(self.rotator.rotate_act(x))
 
     @torch.no_grad()
-    def fold(self) -> nn.Linear:
-        """Fold `W_deploy <- W @ H` in FP64 accumulation and return unwrapped `nn.Linear` (0 runtime ops)."""
-        w_folded = self.rotator.rotate_weight(self.linear.weight.data, fp64=True)
-        self.linear.weight.data.copy_(w_folded)
+    def fold(self, row_chunk: int = 16384) -> nn.Linear:
+        """Fold `W_deploy <- W @ H` in row-chunked FP64 accumulation (low VRAM) and return unwrapped `nn.Linear`."""
+        W = self.linear.weight.data
+        for lo in range(0, W.shape[0], row_chunk):
+            hi = min(W.shape[0], lo + row_chunk)
+            W[lo:hi].copy_(self.rotator.rotate_weight(W[lo:hi], fp64=True))
         return self.linear
 
 
@@ -287,6 +289,7 @@ def apply_hadasmooth(
     freeze_final_norm: bool = False,
     block_size: Optional[int] = None,
     lm_head_name: Optional[str] = None,
+    pre_rotate: bool = False,
 ) -> nn.Module:
     """Wrap `lm_head` (and tied input embedding, if weight-tied) with HadaSmooth for QAT/SFT/refit.
 
@@ -306,6 +309,15 @@ def apply_hadasmooth(
         raise TypeError(f"{head_name} must be an uncompressed nn.Linear, got {type(head_mod).__name__}")
 
     wrapped_head = HadaSmoothLinear(head_mod, block_size=block_size)
+    if pre_rotate:
+        # Pretrained QAT/kl_refit exact step-0 equivalence: W_train <- W_orig @ H^T in chunked FP64!
+        # Guarantees both HadaSmoothLinear `(x @ H^T) @ W_train^T == x @ W_orig^T` AND tied
+        # DualHadamardEmbedding `W_train[ids] @ H == W_orig[ids]` with 0 step-0 shock!
+        with torch.no_grad():
+            W = head_mod.weight.data
+            for lo in range(0, W.shape[0], 16384):
+                hi = min(W.shape[0], lo + 16384)
+                W[lo:hi].copy_(wrapped_head.rotator.rotate_act(W[lo:hi].to(torch.float64)).to(W.dtype))
     _set_submod(model, head_name, wrapped_head)
 
     # Detect weight-tied input embedding and wrap with exact DualHadamardEmbedding
