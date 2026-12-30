@@ -44,6 +44,22 @@ def to_block_diag_128(H_out):
     )
 
 
+def hout_trace(H_out):
+    """Return exact scalar trace tr(H_out) in float64 for 1D diag, 2D dense, or 3D [nb, B, B] block-diag H_out."""
+    t = torch.as_tensor(H_out)
+    if t.ndim == 1:
+        return float(t.double().sum().item())
+    if t.ndim == 2:
+        if t.shape[0] != t.shape[1]:
+            raise ValueError(f"Expected square 2D H_out, got {tuple(t.shape)}")
+        return float(t.diagonal().double().sum().item())
+    if t.ndim == 3:
+        if t.shape[1] != t.shape[2]:
+            raise ValueError(f"Expected square 3D block-diag H_out [nb, B, B], got {tuple(t.shape)}")
+        return float(t.diagonal(dim1=-2, dim2=-1).double().sum().item())
+    raise ValueError(f"Unsupported H_out ndim={t.ndim} (shape={tuple(t.shape)})")
+
+
 def share_dense_hout_for_moe_down(dense_hout_by_layer, *, block_diag_128=True):
     """Prepare per-layer dense residual H_out for zero-extra-capture MoE down_proj reuse.
 

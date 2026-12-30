@@ -255,6 +255,156 @@ def load_hf_direct_into_tp_model(net: nn.Module, hf_ckpt_dir: str, rank: int, wo
         print(f"  [DirectHF] Loaded {loaded_cnt[0]} tensors/rank directly onto GPU in {time.perf_counter()-t0:.1f}s!", flush=True)
 
 
+def _default_ladder_for_bpw(target_bpw):
+    """Pick a sensible rate ladder (in k4 units) bracketing target_bpw."""
+    bpw = float(target_bpw)
+    if bpw <= 2.25:
+        return (4, 5, 6, 8, 10)
+    if bpw <= 2.75:
+        return (6, 8, 10, 12, 14)
+    if bpw <= 3.50:
+        return (10, 12, 14, 16)
+    return (12, 14, 16, 20)
+
+
+def _target_gib_for_bpw(target_bpw, n_layers, n_experts, hidden, inter, shared_su=True):
+    """Exact HTR-W1.1 routed MoE storage GiB for average rate `target_bpw`."""
+    b_lo = dsv41.expert_w11_bytes(4, hidden=hidden, inter=inter, shared_su=shared_su)
+    b_hi = dsv41.expert_w11_bytes(16, hidden=hidden, inter=inter, shared_su=shared_su)
+    slope_per_bpw = (b_hi - b_lo) / 3.0  # K=1.00 -> K=4.00 span
+    fixed_overhead = b_lo - slope_per_bpw * 1.0
+    per_exp_bytes = fixed_overhead + float(target_bpw) * slope_per_bpw
+    return (n_layers * n_experts * per_exp_bytes) / (1024 ** 3)
+
+
+def build_and_save_alloc_plan(
+    out_dir,
+    *,
+    n_layers,
+    n_experts,
+    hidden,
+    inter,
+    target_bpw,
+    alloc_mode="kf_hessian",
+    hout_gamma=0.65,
+    hout_clip=16.0,
+    ladder=None,
+    floor_k4=0,
+    split_w2=False,
+    w2_boost=1.0,
+):
+    """Build alloc_plan.json from saved routing_stats.safetensors + Pass-2 H_out traces (if available).
+
+    Combines routing mass (`sum_w2`), per-expert input Hessian trace (`hin_tr_w13` / `hin_tr_w2`), and
+    Pass-2 residual-stream Kronecker-Fisher trace (`moe_residual.H_out`) when `alloc_mode="kf_hessian"`.
+    Safe to call after Pass 1 (provisional) and again after Pass 2 (KF-refined) or standalone.
+    """
+    out_dir = Path(out_dir)
+    rs_path = out_dir / "routing_stats.safetensors"
+    if not rs_path.exists():
+        return None
+    # Clone loaded tensors off mmap before any atomic rewrite of routing_stats.safetensors
+    rs = {k: v.clone() for k, v in load_file(str(rs_path)).items()}
+    all_sw = rs["sum_w2"].double()
+    hin_w13 = rs.get("hin_tr_w13", None)
+    hin_w2 = rs.get("hin_tr_w2", None)
+
+    # Collect Pass-2 residual-stream Kronecker-Fisher traces tr(H_out[L]) when present
+    hout_tr = torch.zeros(n_layers, dtype=torch.float64)
+    n_hout_found = 0
+    for L in range(n_layers):
+        lp = out_dir / "hessians_dense" / f"layer_{L:02d}.safetensors"
+        if not lp.exists():
+            continue
+        d_dense = load_file(str(lp))
+        ho = d_dense.get("moe_residual.H_out", d_dense.get("shared_experts.w2.H_out", None))
+        if ho is not None:
+            hout_tr[L] = hout.hout_trace(ho)
+            n_hout_found += 1
+
+    if n_hout_found > 0:
+        rs["hout_trace"] = hout_tr.float().contiguous()
+        tmp_rs = out_dir / "routing_stats.safetensors.tmp"
+        save_file(rs, str(tmp_rs))
+        os.replace(str(tmp_rs), str(rs_path))
+
+    use_ladder = tuple(ladder) if ladder else _default_ladder_for_bpw(target_bpw)
+    use_floor = int(floor_k4) if int(floor_k4) > 0 else int(min(use_ladder))
+    target_gib = _target_gib_for_bpw(target_bpw, n_layers, n_experts, hidden, inter, shared_su=True)
+
+    use_hout = hout_tr if (alloc_mode == "kf_hessian" and n_hout_found > 0 and float(hout_gamma) != 0.0) else None
+    use_hin13 = hin_w13 if (alloc_mode == "kf_hessian" and hin_w13 is not None) else None
+    use_hin2 = hin_w2 if (alloc_mode == "kf_hessian" and hin_w2 is not None) else None
+    clip_val = float(hout_clip) if (hout_clip is not None and float(hout_clip) >= 1.0) else None
+
+    with torch.device("cpu"):
+        if split_w2:
+            scores_w13 = dsv41.compute_kf_expert_importance(
+                all_sw, hin_traces=use_hin13, hout_traces=use_hout,
+                hout_gamma=hout_gamma, hout_clip_ratio=clip_val,
+            )
+            scores_w2 = dsv41.compute_kf_expert_importance(
+                all_sw, hin_traces=use_hin2, hout_traces=use_hout,
+                hout_gamma=hout_gamma, hout_clip_ratio=clip_val,
+            )
+            plan = dsv41.allocate_expert_k_split(
+                scores_w13, scores_w2, target_gib=target_gib,
+                n_layers=n_layers, n_experts=n_experts,
+                ladder=use_ladder, floor_k4=use_floor,
+                hidden=hidden, inter=inter, w2_boost=w2_boost,
+            )
+            plan_json = {
+                "k4_plan": plan["k4_table"].tolist(),
+                "k4_plan_w2": plan["k4_table_w2"].tolist(),
+                "avg_bpw": float(plan["avg_bpw"]),
+                "total_gib": float(plan["total_gib"]),
+                "hist_w13": plan["hist_w13"],
+                "hist_w2": plan["hist_w2"],
+                "target_bpw": float(target_bpw),
+                "target_gib": float(target_gib),
+                "alloc_mode": alloc_mode,
+                "hout_layers_used": n_hout_found,
+                "hout_gamma": float(hout_gamma) if use_hout is not None else 0.0,
+                "hin_trace_used": bool(use_hin13 is not None),
+                "ladder": list(use_ladder),
+            }
+        else:
+            hin_comb = None
+            if use_hin13 is not None and use_hin2 is not None:
+                # Combined normalized w13 (2/3 weights) + w2 (1/3 weights) input Hessian energy
+                hin_comb = (2.0 / 3.0) * dsv41._median_normalize_positive(use_hin13.double()) + (
+                    1.0 / 3.0
+                ) * dsv41._median_normalize_positive(use_hin2.double())
+            elif use_hin13 is not None:
+                hin_comb = use_hin13
+            scores = dsv41.compute_kf_expert_importance(
+                all_sw, hin_traces=hin_comb, hout_traces=use_hout,
+                hout_gamma=hout_gamma, hout_clip_ratio=clip_val,
+            )
+            plan = dsv41.allocate_expert_k(
+                scores, target_gib=target_gib,
+                n_layers=n_layers, n_experts=n_experts,
+                ladder=use_ladder, floor_k4=use_floor,
+                hidden=hidden, inter=inter,
+            )
+            plan_json = {
+                "k4_plan": plan["k4_table"].tolist(),
+                "avg_bpw": float(plan["avg_bpw"]),
+                "total_gib": float(plan["total_gib"]),
+                "hist": plan["hist"],
+                "target_bpw": float(target_bpw),
+                "target_gib": float(target_gib),
+                "alloc_mode": alloc_mode,
+                "hout_layers_used": n_hout_found,
+                "hout_gamma": float(hout_gamma) if use_hout is not None else 0.0,
+                "hin_trace_used": bool(hin_comb is not None),
+                "ladder": list(use_ladder),
+            }
+    with open(out_dir / "alloc_plan.json", "w", encoding="utf-8") as f:
+        json.dump(plan_json, f, indent=2)
+    return plan_json
+
+
 def main():
     ap = argparse.ArgumentParser(description="DeepSeek-V4.1-Flash-1214 TP=4/8 Fast Layer-by-Layer MaCa H_in + Fisher H_out collector")
     ap.add_argument("--hf-ckpt-dir", default="")
@@ -271,6 +421,20 @@ def main():
     ap.add_argument("--skip-pass1", action="store_true")
     ap.add_argument("--skip-pass2", action="store_true")
     ap.add_argument("--target-bpw", type=float, default=1.552)
+    ap.add_argument("--alloc-mode", default="kf_hessian", choices=("kf_hessian", "routing_only"),
+                    help="Expert knapsack scoring mode (default: kf_hessian = H_out^gamma * sum_w2 * H_in_trace)")
+    ap.add_argument("--alloc-hout-gamma", type=float, default=0.65,
+                    help="Damping exponent on layer Kronecker-Fisher tr(H_out) curve (default: 0.65; 0 disables)")
+    ap.add_argument("--alloc-hout-clip", type=float, default=16.0,
+                    help="Clamp relative tr(H_out) to [1/clip, clip] before applying gamma (default: 16.0)")
+    ap.add_argument("--alloc-ladder", default="",
+                    help="Optional comma-separated k4 ladder (e.g. 10,12,14,16 for K2.5..K4.0); auto from target-bpw if empty")
+    ap.add_argument("--alloc-floor-k4", type=int, default=0,
+                    help="Optional minimum k4 floor in ladder (default: min(ladder))")
+    ap.add_argument("--alloc-split-w2", action="store_true",
+                    help="Emit joint asymmetric k4_plan + k4_plan_w2 prioritizing direct residual-stream w2")
+    ap.add_argument("--alloc-w2-boost", type=float, default=1.0,
+                    help="Optional extra score multiplier for w2 under --alloc-split-w2 (default: 1.0)")
     ap.add_argument("--moe-hess-device", default="auto")
     ap.add_argument("--tiny-tp-smoke", action="store_true")
     args = ap.parse_args()
@@ -404,6 +568,8 @@ def main():
         H2_gpu = torch.zeros((n_local_exp, margs.moe_inter_dim, margs.moe_inter_dim), dtype=torch.float32, device=dev)
         global_tok_count = torch.zeros((n_layers, n_local_exp), dtype=torch.int64, device="cpu")
         global_sum_w2 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64, device="cpu")
+        global_hin_tr_w13 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64, device="cpu")
+        global_hin_tr_w2 = torch.zeros((n_layers, n_local_exp), dtype=torch.float64, device="cpu")
 
         buckets = [
             ("2k", pack_npz["s2048"], args.batch_size_2k),
@@ -413,12 +579,16 @@ def main():
 
         for ci, (l0, l1) in enumerate(chunks):
             last_f = out_dir / "hessians_moe" / f"layer_{l1-1:02d}_rank{rank}.safetensors"
-            if last_f.exists() and (l1 < n_layers or (out_dir / "alloc_plan.json").exists()):
+            if last_f.exists() and (l1 < n_layers or (out_dir / "routing_stats.safetensors").exists() or (out_dir / "alloc_plan.json").exists()):
                 # Reload routing stats from saved moe files so final alloc_plan is complete on resume!
                 for L in range(l0, l1):
                     d_saved = load_file(str(out_dir / "hessians_moe" / f"layer_{L:02d}_rank{rank}.safetensors"))
                     global_tok_count[L].copy_(d_saved["tok_count"])
                     global_sum_w2[L].copy_(d_saved["sum_w2"].double())
+                    if "hin_tr_w13" in d_saved:
+                        global_hin_tr_w13[L].copy_(d_saved["hin_tr_w13"].double())
+                    if "hin_tr_w2" in d_saved:
+                        global_hin_tr_w2[L].copy_(d_saved["hin_tr_w2"].double())
                 if rank == 0:
                     print(f"[Pass 1] Chunk {l0}:{l1} already saved, skipping!", flush=True)
                 continue
@@ -640,6 +810,9 @@ def main():
                     denom = b_sum_w2[L - l0].clamp(min=1e-12).float()[:, None]
                     cur_w13[L].div_(denom)
                     cur_w2[L].div_(denom)
+                    # Record exact MaCa-weighted per-expert mean input Hessian trace before trace-normalization
+                    global_hin_tr_w13[L].add_(cur_w13[L][:, diag13_cpu].double().sum(dim=1), alpha=bw)
+                    global_hin_tr_w2[L].add_(cur_w2[L][:, diag2_cpu].double().sum(dim=1), alpha=bw)
                     trace_norm_triu_inplace(cur_w13[L], margs.dim, diag13_cpu)
                     trace_norm_triu_inplace(cur_w2[L], margs.moe_inter_dim, diag2_cpu)
                     for e0 in range(0, n_local_exp, 16):
@@ -680,6 +853,8 @@ def main():
                         "w2_triu": maca_w2.pop(L).cpu().contiguous(),
                         "tok_count": global_tok_count[L].contiguous(),
                         "sum_w2": global_sum_w2[L].float().contiguous(),
+                        "hin_tr_w13": global_hin_tr_w13[L].float().contiguous(),
+                        "hin_tr_w2": global_hin_tr_w2[L].float().contiguous(),
                     },
                     str(out_dir / "hessians_moe" / f"layer_{L:02d}_rank{rank}.safetensors"),
                 )
@@ -696,39 +871,32 @@ def main():
 
         tc_gpu = global_tok_count.to(dev)
         sw_gpu = global_sum_w2.to(dev)
+        tr13_gpu = global_hin_tr_w13.to(dev)
+        tr2_gpu = global_hin_tr_w2.to(dev)
         if world_size > 1:
             tc_list = [torch.empty_like(tc_gpu) for _ in range(world_size)]
             sw_list = [torch.empty_like(sw_gpu) for _ in range(world_size)]
+            tr13_list = [torch.empty_like(tr13_gpu) for _ in range(world_size)]
+            tr2_list = [torch.empty_like(tr2_gpu) for _ in range(world_size)]
             dist.all_gather(tc_list, tc_gpu)
             dist.all_gather(sw_list, sw_gpu)
+            dist.all_gather(tr13_list, tr13_gpu)
+            dist.all_gather(tr2_list, tr2_gpu)
             all_tc = torch.cat(tc_list, dim=1).cpu()
             all_sw = torch.cat(sw_list, dim=1).cpu()
+            all_tr13 = torch.cat(tr13_list, dim=1).cpu()
+            all_tr2 = torch.cat(tr2_list, dim=1).cpu()
         else:
             all_tc, all_sw = global_tok_count, global_sum_w2
+            all_tr13, all_tr2 = global_hin_tr_w13, global_hin_tr_w2
         if rank == 0:
-            save_file({"tok_count": all_tc, "sum_w2": all_sw.float()}, str(out_dir / "routing_stats.safetensors"))
-            target_gib = 98.5 * (float(args.target_bpw) / 1.552)
-            with torch.device("cpu"):
-                plan = dsv41.allocate_expert_k(
-                    all_sw.float(), target_gib=target_gib,
-                    n_layers=n_layers, n_experts=margs.n_routed_experts,
-                    hidden=margs.dim, inter=margs.moe_inter_dim,
-                )
-            plan_json = {
-                "k4_plan": plan["k4_table"].tolist(),
-                "avg_bpw": float(plan["avg_bpw"]),
-                "total_gib": float(plan["total_gib"]),
-                "hist": plan["hist"],
-                "target_bpw": float(args.target_bpw),
-                "target_gib": float(target_gib),
-            }
-            with open(out_dir / "alloc_plan.json", "w", encoding="utf-8") as f:
-                json.dump(plan_json, f, indent=2)
-            print(
-                f"  Saved routing_stats.safetensors + alloc_plan.json "
-                f"(avg_bpw={plan_json['avg_bpw']:.4f}, total_gib={plan_json['total_gib']:.2f} GiB, hist={plan_json['hist']})",
-                flush=True,
-            )
+            rs_dict = {"tok_count": all_tc, "sum_w2": all_sw.float()}
+            if all_tr13.max().item() > 0:
+                rs_dict["hin_tr_w13"] = all_tr13.float().contiguous()
+            if all_tr2.max().item() > 0:
+                rs_dict["hin_tr_w2"] = all_tr2.float().contiguous()
+            save_file(rs_dict, str(out_dir / "routing_stats.safetensors"))
+            print(f"  Saved routing_stats.safetensors (keys={sorted(rs_dict.keys())})", flush=True)
         if world_size > 1:
             dist.barrier()
 
@@ -868,7 +1036,8 @@ def main():
         if rank == 0:
             for L in range(n_layers):
                 lp = out_dir / "hessians_dense" / f"layer_{L:02d}.safetensors"
-                existing = dict(load_file(str(lp))) if lp.exists() else {}
+                # Clone off mmap and write via temp file + atomic replace (never overwrite active mmap in place!)
+                existing = {k: v.clone() for k, v in load_file(str(lp)).items()} if lp.exists() else {}
                 for short_k, full_k in [
                     ("moe_residual", f"base.layers.{L}.ffn.shared_experts.w2"),
                     ("shared_experts.w2", f"base.layers.{L}.ffn.shared_experts.w2"),
@@ -878,8 +1047,36 @@ def main():
                 ]:
                     if full_k in H_out_dict:
                         existing[f"{short_k}.H_out"] = H_out_dict[full_k].contiguous().clone()
-                save_file(existing, str(lp))
+                tmp_lp = lp.with_suffix(".safetensors.tmp")
+                save_file(existing, str(tmp_lp))
+                os.replace(str(tmp_lp), str(lp))
             print("  Merged 128x128 block-diagonal H_out into hessians_dense/layer_*.safetensors!", flush=True)
+
+    if rank == 0:
+        parsed_ladder = tuple(int(x) for x in args.alloc_ladder.split(",") if x.strip()) if args.alloc_ladder else None
+        plan_json = build_and_save_alloc_plan(
+            out_dir,
+            n_layers=n_layers,
+            n_experts=margs.n_routed_experts,
+            hidden=margs.dim,
+            inter=margs.moe_inter_dim,
+            target_bpw=args.target_bpw,
+            alloc_mode=args.alloc_mode,
+            hout_gamma=args.alloc_hout_gamma,
+            hout_clip=args.alloc_hout_clip,
+            ladder=parsed_ladder,
+            floor_k4=args.alloc_floor_k4,
+            split_w2=args.alloc_split_w2,
+            w2_boost=args.alloc_w2_boost,
+        )
+        if plan_json is not None:
+            hist_str = plan_json.get("hist") or {"w13": plan_json.get("hist_w13"), "w2": plan_json.get("hist_w2")}
+            print(
+                f"  Saved alloc_plan.json (mode={plan_json['alloc_mode']}, hout_layers={plan_json['hout_layers_used']}, "
+                f"hin_trace={plan_json['hin_trace_used']}, avg_bpw={plan_json['avg_bpw']:.4f}, "
+                f"total_gib={plan_json['total_gib']:.2f} GiB, hist={hist_str})",
+                flush=True,
+            )
 
     if world_size > 1:
         dist.barrier()

@@ -72,6 +72,149 @@ class TestDSV41LoadersAndPlan(unittest.TestCase):
         self.assertTrue(torch.isfinite(H13_fin).all())
         self.assertTrue(torch.allclose(H13_fin[1], H13_fin[2]))
 
+    def test_k4_sqnr_db_covers_all_wire_rates_and_ernie_308_ladder(self):
+        self.assertEqual(set(dsv41.K4_SQNR_DB.keys()), set(wire.K4_SCHED.keys()))
+        ordered = [dsv41.K4_SQNR_DB[k4] for k4 in sorted(wire.K4_SCHED)]
+        for i in range(len(ordered) - 1):
+            self.assertGreater(ordered[i + 1], ordered[i])
+
+        # ERNIE-5.5 42x512 routed MoE allocation at avg ~3.08 bpw using K2.5/3.0/3.5/4.0 ladder
+        g = torch.Generator().manual_seed(55)
+        L, E, hidden, inter = 42, 512, 2048, 2048  # ERNIE-5.5 latent MoE (moe_latent_size=2048)
+        routing = torch.rand(L, E, generator=g).pow(2)
+        hin = torch.rand(L, E, generator=g) + 0.5
+        hout_tr = torch.ones(L)
+        hout_tr[0] = 12.0
+        hout_tr[1] = 8.0
+        hout_tr[-1] = 10.0
+        scores = dsv41.compute_kf_expert_importance(routing, hin_traces=hin, hout_traces=hout_tr, hout_gamma=0.65)
+        target_gib = (
+            L * E * (
+                dsv41.expert_w11_bytes(12, hidden=hidden, inter=inter, shared_su=True)
+                + 0.08 * (
+                    dsv41.expert_w11_bytes(16, hidden=hidden, inter=inter, shared_su=True)
+                    - dsv41.expert_w11_bytes(12, hidden=hidden, inter=inter, shared_su=True)
+                )
+            ) / (1024 ** 3)
+        )
+        plan = dsv41.allocate_expert_k(
+            scores, target_gib=target_gib, n_layers=L, n_experts=E,
+            ladder=(10, 12, 14, 16), floor_k4=10, hidden=hidden, inter=inter,
+        )
+        self.assertLessEqual(plan["total_gib"], target_gib + 1e-9)
+        self.assertAlmostEqual(plan["avg_bpw"], 3.08, delta=0.02)
+        # Fisher-hot layers (L0, L1, L41) must receive strictly higher avg rate than cold middle layers
+        hot_avg = plan["k4_table"][[0, 1, -1]].float().mean().item()
+        mid_avg = plan["k4_table"][10:30].float().mean().item()
+        self.assertGreater(hot_avg, mid_avg + 0.5)
+
+    def test_knapsack_exact_bytes_and_no_step_skip_undercharge(self):
+        # Mixed 0.25-bit and 0.50-bit steps right on a tight byte boundary
+        L, E, hidden, inter = 2, 8, 256, 128
+        scores = torch.linspace(1.0, 16.0, L * E).reshape(L, E)
+        b_floor = dsv41.expert_w11_bytes(4, hidden=hidden, inter=inter, shared_su=True)
+        b_step1 = dsv41.expert_w11_bytes(5, hidden=hidden, inter=inter, shared_su=True) - b_floor
+        # Exact budget for floor + 7 single-quarter-bit steps (cannot fit an extra 2-step jump)
+        target_bytes = L * E * b_floor + 7 * b_step1 + 100
+        plan = dsv41.allocate_expert_k(
+            scores, target_gib=target_bytes / (1024 ** 3), n_layers=L, n_experts=E,
+            ladder=(4, 5, 6, 8, 10), floor_k4=4, hidden=hidden, inter=inter,
+        )
+        recomputed = sum(
+            dsv41.expert_w11_bytes(int(k), hidden=hidden, inter=inter, shared_su=True)
+            for k in plan["k4_table"].reshape(-1).tolist()
+        )
+        self.assertEqual(plan["total_bytes"], recomputed)
+        self.assertLessEqual(plan["total_bytes"], target_bytes)
+
+    def test_hout_trace_and_kf_importance_guards(self):
+        # 1D, 2D, and 3D block-diag H_out trace parity
+        g = torch.Generator().manual_seed(9)
+        A = torch.randn(256, 256, generator=g)
+        H2d = A.T @ A
+        H3d = hout.to_block_diag_128(H2d)
+        H1d = H2d.diagonal()
+        t2 = hout.hout_trace(H2d)
+        self.assertAlmostEqual(t2, hout.hout_trace(H3d), places=3)
+        self.assertAlmostEqual(t2, hout.hout_trace(H1d), places=3)
+
+        # routing_already_in_hin=True avoids double-counting routing_sum_w2
+        routing = torch.tensor([[1.0, 4.0], [1.0, 4.0]])
+        hin_unnorm = torch.tensor([[2.0, 8.0], [2.0, 8.0]])
+        s_no_dbl = dsv41.compute_kf_expert_importance(routing, hin_traces=hin_unnorm, routing_already_in_hin=True)
+        self.assertAlmostEqual(float(s_no_dbl[0, 1] / s_no_dbl[0, 0]), 4.0, places=6)
+
+        # Zero H_out on one layer stays neutral (1.0) rather than zeroing out the layer
+        s_ho = dsv41.compute_kf_expert_importance(routing, hout_traces=torch.tensor([0.0, 9.0]), hout_gamma=0.5)
+        self.assertGreater(float(s_ho[0, 0]), 0.0)
+        self.assertAlmostEqual(float(s_ho[0, 0]), float(s_ho[1, 0]), places=6)
+
+    def test_allocate_expert_k_split_and_post_pass2_plan_builder(self):
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+        from safetensors.torch import load_file, save_file
+
+        L, E, hidden, inter = 4, 8, 256, 128
+        # Equal routing across all layers, but Layer 0 has 16x higher H_out trace
+        routing = torch.ones(L, E)
+        hin_w13 = torch.ones(L, E)
+        hin_w2 = torch.ones(L, E)
+        # Make experts 0..3 hotter within each layer
+        routing[:, :4] = 3.0
+
+        # Direct split allocator test: w2 costs half of w13 so w2 gets promoted first at equal score
+        scores = dsv41.compute_kf_expert_importance(routing, hout_traces=torch.tensor([16.0, 1.0, 1.0, 1.0]), hout_gamma=0.65)
+        b10 = dsv41.expert_w11_bytes(10, hidden=hidden, inter=inter, shared_su=True)
+        b14 = dsv41.expert_w11_bytes(14, hidden=hidden, inter=inter, shared_su=True)
+        target_gib = (L * E * (0.65 * b10 + 0.35 * b14)) / (1024 ** 3)
+        sp = dsv41.allocate_expert_k_split(
+            scores, scores, target_gib=target_gib, n_layers=L, n_experts=E,
+            ladder=(10, 12, 14, 16), floor_k4=10, hidden=hidden, inter=inter,
+        )
+        self.assertLessEqual(sp["total_gib"], target_gib + 1e-9)
+        self.assertGreater(sp["k4_table_w2"].float().mean().item(), sp["k4_table"].float().mean().item())
+        self.assertGreater(sp["k4_table_w2"][0].float().mean().item(), sp["k4_table_w2"][2].float().mean().item())
+
+        # End-to-end test of scripts/dsv41_collect_hessians.py::build_and_save_alloc_plan
+        spec = importlib.util.spec_from_file_location("dsv41_collect_hessians", "scripts/dsv41_collect_hessians.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            (td_p / "hessians_dense").mkdir()
+            save_file(
+                {"tok_count": torch.ones(L, E, dtype=torch.int64), "sum_w2": routing.float(),
+                 "hin_tr_w13": hin_w13.float(), "hin_tr_w2": hin_w2.float()},
+                str(td_p / "routing_stats.safetensors"),
+            )
+            for l_idx, mult in enumerate((16.0, 1.0, 1.0, 1.0)):
+                ho = torch.eye(128).unsqueeze(0).repeat(2, 1, 1) * mult
+                save_file({"moe_residual.H_out": ho}, str(td_p / "hessians_dense" / f"layer_{l_idx:02d}.safetensors"))
+
+            pj_kf = mod.build_and_save_alloc_plan(
+                td_p, n_layers=L, n_experts=E, hidden=hidden, inter=inter,
+                target_bpw=3.08, alloc_mode="kf_hessian", hout_gamma=0.65,
+                ladder=(10, 12, 14, 16), split_w2=True,
+            )
+            self.assertEqual(pj_kf["hout_layers_used"], L)
+            self.assertTrue(pj_kf["hin_trace_used"])
+            self.assertIn("k4_plan_w2", pj_kf)
+            rs_after = load_file(str(td_p / "routing_stats.safetensors"))
+            self.assertIn("hout_trace", rs_after)
+            self.assertGreater(float(rs_after["hout_trace"][0]), float(rs_after["hout_trace"][1]) * 10.0)
+            l0_kf = sum(pj_kf["k4_plan"][0]) + sum(pj_kf["k4_plan_w2"][0])
+            l2_kf = sum(pj_kf["k4_plan"][2]) + sum(pj_kf["k4_plan_w2"][2])
+            self.assertGreater(l0_kf, l2_kf)
+
+            pj_ro = mod.build_and_save_alloc_plan(
+                td_p, n_layers=L, n_experts=E, hidden=hidden, inter=inter,
+                target_bpw=3.08, alloc_mode="routing_only", ladder=(10, 12, 14, 16),
+            )
+            self.assertEqual(pj_ro["hout_gamma"], 0.0)
+            self.assertFalse(pj_ro["hin_trace_used"])
+
     def test_full_dsv41_plan_fits_128gb_strix_halo(self):
         for mode in ("knapsack", "profile_a", "profile_b"):
             plan = dsv41.build_dsv41_plan(routed_target_gib=98.5, mode=mode, draft_k=1.5)

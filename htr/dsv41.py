@@ -52,7 +52,8 @@ DSV41_BACKBONE_K = {
     "attn.wo_a": 4,  # split into 8 independent [1024, 4096] groups g0..g7
 }
 
-# Measured gfx1151 QTIP-seam Gaussian SQNR (dB) per k4 for marginal gain-per-byte knapsack allocation
+# Measured rdna24 QTIP-seam Gaussian SQNR (dB) per k4 for marginal gain-per-byte knapsack allocation.
+# Covers every rate in wire.K4_SCHED (K1.00..K8.00).
 K4_SQNR_DB = {
     4: 5.64,   # K1.00
     5: 7.14,   # K1.25
@@ -61,6 +62,12 @@ K4_SQNR_DB = {
     8: 11.59,  # K2.00
     10: 14.53, # K2.50
     12: 17.43, # K3.00
+    14: 20.36, # K3.50
+    16: 23.21, # K4.00
+    20: 28.47, # K5.00
+    24: 33.29, # K6.00
+    28: 35.86, # K7.00
+    32: 37.69, # K8.00
 }
 
 
@@ -118,21 +125,105 @@ def split_wo_a_groups(wo_a_weight, o_groups=DSV41_O_GROUPS):
     return list(wo_a_weight.contiguous().chunk(o_groups, dim=0))
 
 
+def expert_proj_w11_bytes(k4, out_dim, in_dim, shared_su=False):
+    """Exact HTR-W1.1-MoE storage bytes for one routed projection [out_dim, in_dim] in a 16B-aligned pool."""
+    w_tile = 2 * k4
+    n_tiles = (out_dim // 16) * (in_dim // 16)
+    words = n_tiles * w_tile
+    words += (-words) & 3
+    q_bytes = words * 4
+    scale_bytes = out_dim * 2
+    sign_bytes = (0 if shared_su else in_dim // 8) + out_dim // 8
+    meta_bytes = 16  # 2x uint64 (word_offset, packed k4|codec|flags)
+    return q_bytes + scale_bytes + sign_bytes + meta_bytes
+
+
 def expert_w11_bytes(k4, hidden=DSV41_HIDDEN, inter=DSV41_MOE_INTER, shared_su=True):
     """Exact HTR-W1.1-MoE storage bytes for one routed expert (w1 + w3 + w2, 16B-aligned pool)."""
-    w_tile = 2 * k4
-    # w13: [2*inter, hidden], w2: [hidden, inter]
-    n_tiles_w13 = (2 * inter // 16) * (hidden // 16)
-    n_tiles_w2 = (hidden // 16) * (inter // 16)
-    words_w13 = n_tiles_w13 * w_tile
-    words_w13 += (-words_w13) & 3
-    words_w2 = n_tiles_w2 * w_tile
-    words_w2 += (-words_w2) & 3
-    q_bytes = (words_w13 + words_w2) * 4
-    scale_bytes = (2 * inter + hidden) * 2
-    sign_bytes = (0 if shared_su else hidden // 8) + (2 * inter) // 8 + inter // 8 + hidden // 8
-    meta_bytes = 32  # 2x uint64 for w13 + 2x uint64 for w2
-    return q_bytes + scale_bytes + sign_bytes + meta_bytes
+    return (
+        expert_proj_w11_bytes(k4, 2 * inter, hidden, shared_su=shared_su)
+        + expert_proj_w11_bytes(k4, hidden, inter, shared_su=False)
+    )
+
+
+def _median_normalize_positive(t, eps=1e-12):
+    """Scale non-negative tensor by its median positive value (leaves all-zero tensors as ones)."""
+    pos = t[t > 0]
+    if pos.numel() == 0:
+        return torch.ones_like(t)
+    med = pos.median().clamp(min=eps)
+    return t / med
+
+
+def compute_kf_expert_importance(
+    routing_sum_w2,
+    hin_traces=None,
+    hout_traces=None,
+    *,
+    weight_energy=None,
+    hout_gamma=0.65,
+    hout_clip_ratio=16.0,
+    routing_already_in_hin=False,
+    eps=1e-12,
+):
+    """Compute unified Kronecker-Fisher + input-Hessian + routing importance scores [n_layers, n_experts].
+
+    Combines the three orthogonal axes of second-order logit-KL sensitivity:
+      score[L, e] = (tr(H_out[L])_rel ^ hout_gamma) * routing_mass[L, e] * tr(H_in[L, e])_rel * weight_energy[L, e]_rel
+
+    Args:
+      routing_sum_w2: [L, E] router weight-squared mass per expert (e.g. sum_w2 from Pass 1).
+      hin_traces: Optional [L, E] per-expert input Hessian trace tr(H_in). Pass routing_already_in_hin=True
+                  if hin_traces was accumulated WITHOUT dividing by routing_sum_w2 (prevents double-counting w^2).
+      hout_traces: Optional [L] (residual-stream Fisher tr(H_out[L])) or [L, E]. Missing/zero entries default to 1.0
+                   so layers that skipped Pass 2 stay neutral rather than zeroed.
+      weight_energy: Optional [L, E] Frobenius norm squared ||W||_F^2 (or proxy weight energy).
+      hout_gamma: Damping exponent on relative layer Fisher trace (default 0.65; 0.0 disables KF layer weighting).
+      hout_clip_ratio: Optional clamp on relative H_out trace to [1/clip, clip] before applying hout_gamma.
+                       Set None to disable clipping.
+      routing_already_in_hin: Set True when hin_traces already includes routing_sum_w2 weighting.
+    Returns:
+      Float64 tensor [L, E] of non-negative importance scores.
+    """
+    routing = torch.as_tensor(routing_sum_w2, dtype=torch.float64).clamp(min=0.0)
+    if routing.ndim != 2:
+        raise ValueError(f"routing_sum_w2 must be 2D [L, E], got shape={tuple(routing.shape)}")
+    n_layers, n_experts = routing.shape
+
+    score = torch.ones_like(routing) if routing_already_in_hin else routing.clone()
+
+    if hin_traces is not None:
+        htr = torch.as_tensor(hin_traces, dtype=torch.float64).clamp(min=0.0)
+        if tuple(htr.shape) != (n_layers, n_experts):
+            raise ValueError(f"hin_traces shape {tuple(htr.shape)} != {(n_layers, n_experts)}")
+        score = score * _median_normalize_positive(htr, eps=eps)
+
+    if weight_energy is not None:
+        we = torch.as_tensor(weight_energy, dtype=torch.float64).clamp(min=0.0)
+        if tuple(we.shape) != (n_layers, n_experts):
+            raise ValueError(f"weight_energy shape {tuple(we.shape)} != {(n_layers, n_experts)}")
+        score = score * _median_normalize_positive(we, eps=eps)
+
+    if hout_traces is not None and float(hout_gamma) != 0.0:
+        ho = torch.as_tensor(hout_traces, dtype=torch.float64).clamp(min=0.0)
+        if ho.ndim == 1:
+            if ho.shape[0] != n_layers:
+                raise ValueError(f"1D hout_traces length {ho.shape[0]} != n_layers={n_layers}")
+            ho = ho[:, None]
+        elif tuple(ho.shape) != (n_layers, n_experts):
+            raise ValueError(f"hout_traces shape {tuple(ho.shape)} != {(n_layers, n_experts)}")
+        pos = ho[ho > 0]
+        if pos.numel() > 0:
+            med_ho = pos.median().clamp(min=eps)
+            ho_rel = torch.where(ho > 0, ho / med_ho, torch.ones_like(ho))
+            if hout_clip_ratio is not None:
+                cr = float(hout_clip_ratio)
+                if cr < 1.0:
+                    raise ValueError(f"hout_clip_ratio must be >= 1.0 or None, got {cr}")
+                ho_rel = ho_rel.clamp(min=1.0 / cr, max=cr)
+            score = score * ho_rel.pow(float(hout_gamma))
+
+    return score
 
 
 def allocate_expert_k(
@@ -195,8 +286,8 @@ def allocate_expert_k(
         idx_start = ladder.index(floor_k4)
         cands_gain = []
         cands_ei = []
+        cands_k_lo = []
         cands_k_next = []
-        cands_db = []
         for si in range(idx_start, len(ladder) - 1):
             k_lo, k_hi = ladder[si], ladder[si + 1]
             d_mse = mse_map[k_lo] - mse_map[k_hi]
@@ -204,20 +295,23 @@ def allocate_expert_k(
             density = scores_flat * (d_mse / float(d_bytes))
             cands_gain.append(density)
             cands_ei.append(torch.arange(scores_flat.numel(), dtype=torch.int64))
+            cands_k_lo.append(torch.full((scores_flat.numel(),), k_lo, dtype=torch.int32))
             cands_k_next.append(torch.full((scores_flat.numel(),), k_hi, dtype=torch.int32))
-            cands_db.append(torch.full((scores_flat.numel(),), d_bytes, dtype=torch.int64))
-        all_gain = torch.cat(cands_gain)
-        all_ei = torch.cat(cands_ei)
-        all_k = torch.cat(cands_k_next)
-        all_db = torch.cat(cands_db)
-        order = torch.argsort(all_gain, descending=True)
-        flat_k4 = k4_table.reshape(-1)
-        for idx in order.tolist():
-            db = int(all_db[idx])
-            if total_bytes + db <= target_bytes:
+        if cands_gain:
+            all_gain = torch.cat(cands_gain)
+            all_ei = torch.cat(cands_ei)
+            all_k_lo = torch.cat(cands_k_lo)
+            all_k = torch.cat(cands_k_next)
+            order = torch.argsort(all_gain, descending=True)
+            flat_k4 = k4_table.reshape(-1)
+            for idx in order.tolist():
                 ei = int(all_ei[idx])
+                k_lo = int(all_k_lo[idx])
+                if int(flat_k4[ei]) != k_lo:
+                    continue
                 k_new = int(all_k[idx])
-                if k_new > int(flat_k4[ei]):
+                db = b_map[k_new] - b_map[k_lo]
+                if total_bytes + db <= target_bytes:
                     flat_k4[ei] = k_new
                     total_bytes += db
     else:
@@ -238,6 +332,117 @@ def allocate_expert_k(
         total_gib=tot_b / (1024 ** 3),
         avg_bpw=avg_bpw,
         hist=hist,
+    )
+
+
+def allocate_expert_k_split(
+    scores_w13,
+    scores_w2,
+    target_gib=98.5,
+    n_layers=DSV41_LAYERS,
+    n_experts=DSV41_EXPERTS,
+    ladder=(4, 5, 6, 8, 10),
+    floor_k4=4,
+    hidden=DSV41_HIDDEN,
+    inter=DSV41_MOE_INTER,
+    shared_su=True,
+    w2_boost=1.0,
+):
+    """Joint convex knapsack allocating independent per-expert rates for w13 (gate+up) and w2 (down_proj).
+
+    Matches `htr/dsv41_encode.py`'s `k4_plan` + `k4_plan_w2` schema. Because `w2` costs half the bytes of
+    `w13` (`hidden*inter` vs `2*inter*hidden`) and directly feeds the residual stream, scoring `w13` and `w2`
+    jointly lets Fisher-hot layers upgrade `w2` first under the same strict GiB budget.
+    """
+    s13 = torch.as_tensor(scores_w13, dtype=torch.float64).clamp(min=0.0)
+    s2 = torch.as_tensor(scores_w2, dtype=torch.float64).clamp(min=0.0) * float(w2_boost)
+    assert tuple(s13.shape) == (n_layers, n_experts)
+    assert tuple(s2.shape) == (n_layers, n_experts)
+
+    ladder = tuple(sorted(set(int(v) for v in ladder)))
+    assert floor_k4 in ladder
+    target_bytes = int(target_gib * (1024 ** 3))
+    b13 = {k4: expert_proj_w11_bytes(k4, 2 * inter, hidden, shared_su=shared_su) for k4 in ladder}
+    b2 = {k4: expert_proj_w11_bytes(k4, hidden, inter, shared_su=False) for k4 in ladder}
+    mse_map = {k4: 10.0 ** (-K4_SQNR_DB[k4] / 10.0) for k4 in ladder}
+
+    k4_w13 = torch.full((n_layers, n_experts), int(floor_k4), dtype=torch.int32)
+    k4_w2 = torch.full((n_layers, n_experts), int(floor_k4), dtype=torch.int32)
+    n_items = n_layers * n_experts
+    total_bytes = n_items * (b13[floor_k4] + b2[floor_k4])
+    assert total_bytes <= target_bytes, (
+        f"floor k4={floor_k4} requires {total_bytes / 1024**3:.2f} GiB > target {target_gib:.2f} GiB"
+    )
+
+    # Item ids: 0..n_items-1 = w13, n_items..2*n_items-1 = w2
+    s13_flat = s13.reshape(-1)
+    s2_flat = s2.reshape(-1)
+    idx_start = ladder.index(floor_k4)
+    cands_gain, cands_id, cands_k_lo, cands_k_next = [], [], [], []
+    base_ids_13 = torch.arange(n_items, dtype=torch.int64)
+    base_ids_2 = base_ids_13 + n_items
+    for si in range(idx_start, len(ladder) - 1):
+        k_lo, k_hi = ladder[si], ladder[si + 1]
+        d_mse = mse_map[k_lo] - mse_map[k_hi]
+        db13 = b13[k_hi] - b13[k_lo]
+        db2 = b2[k_hi] - b2[k_lo]
+        cands_gain.append(s13_flat * (d_mse / float(db13)))
+        cands_id.append(base_ids_13)
+        cands_k_lo.append(torch.full((n_items,), k_lo, dtype=torch.int32))
+        cands_k_next.append(torch.full((n_items,), k_hi, dtype=torch.int32))
+        cands_gain.append(s2_flat * (d_mse / float(db2)))
+        cands_id.append(base_ids_2)
+        cands_k_lo.append(torch.full((n_items,), k_lo, dtype=torch.int32))
+        cands_k_next.append(torch.full((n_items,), k_hi, dtype=torch.int32))
+
+    if cands_gain:
+        all_gain = torch.cat(cands_gain)
+        all_id = torch.cat(cands_id)
+        all_k_lo = torch.cat(cands_k_lo)
+        all_k = torch.cat(cands_k_next)
+        order = torch.argsort(all_gain, descending=True)
+        flat_13 = k4_w13.reshape(-1)
+        flat_2 = k4_w2.reshape(-1)
+        for idx in order.tolist():
+            item = int(all_id[idx])
+            k_lo = int(all_k_lo[idx])
+            k_new = int(all_k[idx])
+            if item < n_items:
+                if int(flat_13[item]) != k_lo:
+                    continue
+                db = b13[k_new] - b13[k_lo]
+                if total_bytes + db <= target_bytes:
+                    flat_13[item] = k_new
+                    total_bytes += db
+            else:
+                e2 = item - n_items
+                if int(flat_2[e2]) != k_lo:
+                    continue
+                db = b2[k_new] - b2[k_lo]
+                if total_bytes + db <= target_bytes:
+                    flat_2[e2] = k_new
+                    total_bytes += db
+
+    hist_w13, hist_w2 = {}, {}
+    tot_b = 0
+    for k4 in sorted(wire.K4_SCHED):
+        c13 = int((k4_w13 == k4).sum().item())
+        c2 = int((k4_w2 == k4).sum().item())
+        if c13:
+            hist_w13[f"K{k4 / 4.0:.2f}"] = c13
+            tot_b += c13 * expert_proj_w11_bytes(k4, 2 * inter, hidden, shared_su=shared_su)
+        if c2:
+            hist_w2[f"K{k4 / 4.0:.2f}"] = c2
+            tot_b += c2 * expert_proj_w11_bytes(k4, hidden, inter, shared_su=False)
+    avg_bpw = float((2.0 * k4_w13.float().mean().item() + k4_w2.float().mean().item()) / 12.0)
+    return dict(
+        k4_table=k4_w13,
+        k4_table_w2=k4_w2,
+        total_bytes=tot_b,
+        total_gib=tot_b / (1024 ** 3),
+        avg_bpw=avg_bpw,
+        hist_w13=hist_w13,
+        hist_w2=hist_w2,
     )
 
 
